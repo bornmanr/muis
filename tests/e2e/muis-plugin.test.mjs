@@ -6,8 +6,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import plugin, {
+  agentCommand,
   createMuisPlugin,
+  createPreviewTool,
+  needsShell,
   permissionOf,
+  previewUrl,
+  quoteForCmd,
+  runHelper,
   SESSION_EVENTS,
 } from "../../crates/muis-shell/opencode-plugin/muis.js";
 
@@ -41,7 +47,10 @@ test("default export is a V2 definition opencode can load", () => {
     "session.execution.succeeded",
     "session.execution.failed",
     "form.created",
+    "form.replied",
     "permission.asked",
+    "permission.replied",
+    "permission.rejected",
     "todo.updated",
   ]);
 });
@@ -173,6 +182,52 @@ test("prompt reports the exact session for resume tracking", () => {
   assert.doesNotMatch(joined, /--title/);
 });
 
+test("prompt also clears the waiting mark", () => {
+  const { plugin, calls } = harness();
+  plugin.prompt("ses_exact2");
+  assert.match(calls.join("\n"), /notify --running --session ses_exact2/);
+});
+
+test("notifications carry the session so muis can find the tab", () => {
+  // The server plugin runs in the shared opencode server, where MUIS_TAB_ID
+  // names whichever tab started it: the session is the real route.
+  const { plugin, calls } = harness();
+  plugin.event(created("ses_route", { title: "Route me" }));
+  plugin.event({ type: "session.execution.succeeded", data: { sessionID: "ses_route" } });
+  assert.match(calls.join("\n"), /--session ses_route/);
+});
+
+test("answering a permission or a form clears the waiting mark", () => {
+  const { plugin, calls } = harness();
+  calls.length = 0;
+  plugin.event({ type: "permission.replied", data: { sessionID: "ses_perm" } });
+  plugin.event({ type: "form.replied", data: { sessionID: "ses_form" } });
+  assert.deepEqual(calls, [
+    "notify --running --session ses_perm",
+    "notify --running --session ses_form",
+  ]);
+});
+
+test("execution events alone never clear the mark", () => {
+  // Background work (title generation, subagents, compaction) starts
+  // executions; only the user answering should clear a waiting tab.
+  const { plugin, calls } = harness();
+  plugin.event(created("ses_bg", { title: "Background" }));
+  calls.length = 0;
+  plugin.event({ type: "session.execution.started", data: { sessionID: "ses_bg" } });
+  assert.deepEqual(calls, []);
+});
+
+test("a completion after a reply still raises an alert", () => {
+  const { plugin, calls } = harness();
+  plugin.event(created("ses_cycle", { title: "Cycle" }));
+  plugin.prompt("ses_cycle");
+  plugin.event({ type: "session.execution.succeeded", data: { sessionID: "ses_cycle" } });
+  const joined = calls.join("\n");
+  assert.match(joined, /notify --running --session ses_cycle/);
+  assert.match(joined, /--body Cycle has finished/);
+});
+
 test("session.created reports a new top-level session but not a subagent", () => {
   const { plugin, calls } = harness();
   plugin.event(created("ses_root"));
@@ -217,7 +272,201 @@ test("invalid session ids are never reported", () => {
 test("unrelated events are ignored", () => {
   const { plugin, calls } = harness();
   plugin.event({ type: "session.status", data: { sessionID: "ses_status" } });
-  plugin.event({ type: "session.execution.started", data: { sessionID: "ses_exec" } });
+  plugin.event({ type: "session.deleted", data: { sessionID: "ses_gone" } });
   plugin.event(undefined);
   assert.deepEqual(calls, []);
+});
+
+test("alert contract: every alert is session-routed and every reply clears", () => {
+  // One table for the whole contract. If opencode renames or drops an event,
+  // this test has to change with it — that is the point: the pipeline fails
+  // instead of the alert silently disappearing.
+  const cases = [
+    {
+      name: "turn finished",
+      event: { type: "session.execution.succeeded", data: { sessionID: "ses_c" } },
+      want: /--body Project has finished --session ses_c/,
+    },
+    {
+      name: "turn failed",
+      event: { type: "session.execution.failed", data: { sessionID: "ses_c" } },
+      want: /--body Project failed --session ses_c/,
+    },
+    {
+      name: "permission asked",
+      event: { type: "permission.asked", data: { sessionID: "ses_c", action: "bash" } },
+      want: /needs permission: bash --session ses_c/,
+    },
+    {
+      name: "form asked",
+      event: { type: "form.created", data: { form: { sessionID: "ses_c", title: "Pick" } } },
+      want: /is waiting for your input: Pick --session ses_c/,
+    },
+    {
+      name: "permission replied",
+      event: { type: "permission.replied", data: { sessionID: "ses_c" } },
+      want: /^notify --running --session ses_c$/,
+    },
+    {
+      name: "permission rejected",
+      event: { type: "permission.rejected", data: { sessionID: "ses_c" } },
+      want: /^notify --running --session ses_c$/,
+    },
+    {
+      name: "form replied",
+      event: { type: "form.replied", data: { sessionID: "ses_c" } },
+      want: /^notify --running --session ses_c$/,
+    },
+  ];
+
+  for (const c of cases) {
+    const { plugin, calls } = harness();
+    plugin.event(created("ses_c", { title: "Project", location: { directory: "/w/Project" } }));
+    calls.length = 0;
+    plugin.event(c.event);
+    assert.equal(calls.length, 1, `${c.name}: expected exactly one helper call`);
+    assert.match(calls[0], c.want, `${c.name}: unexpected helper call ${calls[0]}`);
+  }
+
+  // Every case must be subscribed, or opencode would never deliver it.
+  for (const c of cases) {
+    assert.ok(SESSION_EVENTS.includes(c.event.type), `${c.name}: not subscribed`);
+  }
+});
+
+test("a prompt reply clears the mark for its own session", () => {
+  const { plugin, calls } = harness();
+  plugin.prompt("ses_prompt");
+  assert.deepEqual(calls, [
+    "agent session ses_prompt",
+    "notify --running --session ses_prompt",
+  ]);
+});
+
+test("the browser pane tool opens only absolute http(s) URLs", () => {
+  assert.equal(previewUrl("  http://localhost:5173/  "), "http://localhost:5173/");
+  assert.equal(previewUrl("https://example.com/a"), "https://example.com/a");
+  assert.equal(previewUrl("localhost:5173"), "");
+  assert.equal(previewUrl("javascript:alert(1)"), "");
+  assert.equal(previewUrl("file:///etc/passwd"), "");
+  assert.equal(previewUrl(undefined), "");
+});
+
+test("muis_open_url asks muis-agent to open the pane for this session", async () => {
+  const calls = [];
+  const tool = createPreviewTool({
+    openUrl: async (url, session) => {
+      calls.push([url, session]);
+      return null;
+    },
+  });
+  assert.equal(tool.name, "muis_open_url");
+  assert.deepEqual(tool.input.required, ["url"]);
+
+  const answer = await tool.execute({ url: "http://localhost:5173/" }, { sessionID: "ses_pane" });
+  assert.deepEqual(calls, [["http://localhost:5173/", "ses_pane"]]);
+  assert.match(answer, /Opened http:\/\/localhost:5173\//);
+
+  // Hostile input never reaches the helper.
+  calls.length = 0;
+  const refused = await tool.execute({ url: "file:///etc/passwd" }, { sessionID: "ses_pane" });
+  assert.deepEqual(calls, []);
+  assert.match(refused, /needs an http\(s\) URL/);
+});
+
+test("muis_open_url reports a shell it could not reach instead of claiming success", async () => {
+  const tool = createPreviewTool({
+    openUrl: async () => "Could not open http://localhost:5173/: muis is not running.",
+  });
+  const answer = await tool.execute({ url: "http://localhost:5173/" }, {});
+  assert.equal(answer, "Could not open http://localhost:5173/: muis is not running.");
+  assert.doesNotMatch(answer, /^Opened /);
+
+  // A throwing helper is still a tool result, never a crash.
+  const broken = createPreviewTool({
+    openUrl: async () => {
+      throw new Error("spawn ENOENT");
+    },
+  });
+  assert.match(await broken.execute({ url: "http://x/" }, {}), /spawn ENOENT/);
+});
+
+test("helper spawning only uses a Windows shell for .cmd shims", () => {
+  assert.equal(needsShell("muis-agent", "win32"), false);
+  assert.equal(needsShell("C:\\Program Files\\muis\\muis.exe", "win32"), false);
+  assert.equal(needsShell("muis-agent.cmd", "win32"), true);
+  assert.equal(needsShell("muis-agent.BAT", "win32"), true);
+  assert.equal(needsShell("muis-agent.cmd", "linux"), false);
+});
+
+test("quoteForCmd keeps a URL with a query string in one argument", () => {
+  const url = "http://localhost:5173/?a=1&b=2";
+  assert.equal(quoteForCmd(url), `"${url}"`);
+  assert.equal(quoteForCmd("plain"), "plain");
+  assert.equal(quoteForCmd("a b"), '"a b"');
+  assert.equal(quoteForCmd('say "hi"'), '"say ""hi"""');
+});
+
+test("agentCommand picks the sidecar, the single-exe build, or PATH", () => {
+  assert.deepEqual(agentCommand({ MUIS_AGENT_BIN: "/opt/muis-agent" }), {
+    command: "/opt/muis-agent",
+    args: [],
+  });
+  assert.deepEqual(agentCommand({ MUIS_BIN: "/usr/bin/muis" }), {
+    command: "/usr/bin/muis",
+    args: ["--muis-agent"],
+  });
+  assert.deepEqual(agentCommand({}), { command: "muis-agent", args: [] });
+});
+
+test("runHelper resolves the real exit status and stderr", async () => {
+  const ok = await runHelper(process.execPath, ["-e", "process.exit(0)"]);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.code, 0);
+
+  const failed = await runHelper(process.execPath, [
+    "-e",
+    'console.error("could not reach muis"); process.exit(1)',
+  ]);
+  assert.equal(failed.ok, false);
+  assert.equal(failed.code, 1);
+  assert.match(failed.reason, /could not reach muis/);
+
+  // An older helper answers with its own error and then usage; only the
+  // error line is useful to hand back to the model.
+  const usage = await runHelper(process.execPath, [
+    "-e",
+    'console.error("muis-agent: unknown command: open"); console.error("usage: muis-agent open <URL>"); process.exit(2)',
+  ]);
+  assert.equal(usage.code, 2);
+  assert.equal(usage.reason, "muis-agent: unknown command: open");
+
+  const missing = await runHelper("/nonexistent/muis-agent-xyz", ["open", "http://x/"]);
+  assert.equal(missing.ok, false);
+  assert.equal(missing.code, null);
+  assert.ok(missing.reason.length > 0);
+});
+
+test("setup registers the pane tool when opencode has a tool domain", async () => {
+  const added = [];
+  const ctx = {
+    session: { hook: async () => {} },
+    tool: { transform: async (fn) => fn({ add: (def) => added.push(def) }) },
+    event: { subscribe: () => (async function* () {})() },
+  };
+  const cleanup = await plugin.setup(ctx);
+  assert.deepEqual(
+    added.map((t) => t.name),
+    ["muis_open_url"],
+  );
+  assert.equal(typeof cleanup, "function");
+});
+
+test("setup still loads on a build without the tool domain", async () => {
+  const ctx = {
+    session: { hook: async () => {} },
+    event: { subscribe: () => (async function* () {})() },
+  };
+  const cleanup = await plugin.setup(ctx);
+  assert.equal(typeof cleanup, "function");
 });

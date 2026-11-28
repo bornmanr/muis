@@ -4,7 +4,7 @@
 //! workspace directory. The UI turns explicit slash commands into these
 //! calls; the model never chooses a path or command on its own.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub const MAX_DOC_BYTES: u64 = 64 * 1024;
 pub const MAX_DOC_CHARS: usize = 20_000;
@@ -124,6 +124,7 @@ fn truncate_chars(text: &str, max: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
 
     fn workspace(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(

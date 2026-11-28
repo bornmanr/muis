@@ -29,6 +29,7 @@ describe("AppConfig", () => {
           "Answer only from the supplied context. If it is not there, say you do not know.",
         panelWidth: 380,
       },
+      parkAfterMinutes: 30,
     });
     expect(configFromJSON("")).toEqual(defaultConfig());
   });
@@ -139,6 +140,7 @@ describe("AppConfig", () => {
         systemPrompt: "stay short",
         panelWidth: 420,
       },
+      parkAfterMinutes: 45,
     };
     expect(configFromJSON(JSON.stringify(cfg))).toEqual(cfg);
   });

@@ -9,14 +9,17 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+mod backend;
 mod bridge;
 mod logging;
 mod persist;
+mod shell_integration;
 mod snor;
 mod snor_models;
 mod snor_tools;
 
-use bridge::{EventSink, WorkerLaunch, WorkerPool, WORKER_EVENT};
+use backend::Backend;
+use bridge::{env_for_shell, EventSink, WorkerLaunch, WORKER_EVENT};
 use muis_core::notify::ClientRequest;
 use snor::{ChatRequest, SnorEngine, SnorStatus};
 use tauri::{Emitter, Manager};
@@ -54,6 +57,116 @@ fn worker_path() -> Option<PathBuf> {
 /// How the shell starts a session worker: a sibling `muis-worker` process.
 fn worker_launch() -> Option<WorkerLaunch> {
     worker_path().map(WorkerLaunch)
+}
+
+/// Serve a local file to the browser pane. The viewer keeps an allow-list of
+/// paths the UI asked for, so the returned loopback URL reads exactly one
+/// file and nothing else.
+/// Loopback URL for a local file. One server per process; the viewer keeps
+/// its own allow-list of what the UI asked for.
+fn viewer_url(path: &str) -> Result<String, String> {
+    use std::sync::OnceLock;
+    static VIEWER: OnceLock<Result<muis_core::view::ViewServer, String>> = OnceLock::new();
+    let server = VIEWER.get_or_init(|| {
+        muis_core::view::ViewServer::start().map_err(|e| format!("viewer unavailable: {e}"))
+    });
+    server
+        .as_ref()
+        .map_err(|e| e.clone())?
+        .url_for(std::path::Path::new(path))
+}
+
+#[tauri::command]
+fn view_file(path: String) -> Result<String, String> {
+    viewer_url(&path)
+}
+
+/// Create a worktree for a new tab and return its path.
+///
+/// The frontend passes the active tab's cwd and a name; the rest (repo root,
+/// branch, location) is git's answer, never a shell string.
+#[tauri::command]
+fn worktree_create(cwd: String, name: String) -> Result<String, String> {
+    muis_core::worktree::create(std::path::Path::new(&cwd), &name)
+        .map(|path| path.display().to_string())
+}
+
+/// Listening TCP ports whose owner lives in (or below) `cwd`. Read-only
+/// `/proc` scraping, used for the tab tooltip and the control surface.
+#[tauri::command]
+fn list_ports(cwd: String) -> Vec<u16> {
+    muis_core::ports::listening_under(std::path::Path::new(&cwd))
+}
+
+/// Theme packs from `<config>/muis/themes/*.json`.
+///
+/// Each file is `{ "name": "...", "accent": "#rrggbb", "accent2": ...,
+/// "green": ..., "promptPath": ... }`. Invalid files are skipped rather than
+/// failing the whole list, so one typo cannot hide every pack.
+#[tauri::command]
+fn theme_packs() -> serde_json::Value {
+    muis_core::themes::packs_json(&config_dir().join("muis").join("themes"))
+}
+
+/// `$XDG_CONFIG_HOME/claude`-style base, matching `muis-core` paths.
+fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from(".config"))
+}
+
+/// Search saved scrollback for the find bar. Disk-only, so it also covers
+/// sessions that are no longer open.
+#[tauri::command]
+fn search_history(query: String, limit: usize) -> serde_json::Value {
+    let dir = muis_core::paths::state_dir().join("history");
+    let hits = muis_daemon::history::search(&dir, &query, limit.clamp(1, 200));
+    serde_json::json!(hits
+        .iter()
+        .map(|hit| serde_json::json!({
+            "session": hit.session,
+            "line": hit.line,
+            "text": hit.text,
+        }))
+        .collect::<Vec<_>>())
+}
+
+/// Reflect a tab's progress on the desktop taskbar.
+///
+/// The Unity LauncherEntry signal is what Plasma's task manager (and a few
+/// others) listen to. `None` hides the bar. Best-effort: no session bus or no
+/// listener is not an error worth surfacing.
+#[tauri::command]
+fn set_taskbar_progress(percent: Option<f64>) {
+    #[cfg(target_os = "linux")]
+    {
+        use std::collections::HashMap;
+        use zbus::zvariant::Value;
+        let Ok(conn) = zbus::blocking::Connection::session() else {
+            return;
+        };
+        let mut props: HashMap<&str, Value<'_>> = HashMap::new();
+        match percent {
+            Some(value) => {
+                props.insert("progress", Value::from(value.clamp(0.0, 1.0)));
+                props.insert("progress-visible", Value::from(true));
+            }
+            None => {
+                props.insert("progress", Value::from(0.0));
+                props.insert("progress-visible", Value::from(false));
+            }
+        }
+        let _ = conn.emit_signal(
+            Option::<&str>::None,
+            "/com/canonical/Unity/LauncherEntry",
+            "com.canonical.Unity.LauncherEntry",
+            "Update",
+            &("application://muis.desktop", props),
+        );
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = percent;
 }
 
 #[tauri::command]
@@ -196,6 +309,46 @@ fn test_mode() -> bool {
 /// Notification socket this shell serves and injects into every pty. Test
 /// mode uses a distinct socket so it never collides with a running muis (and
 /// its terminals' `muis-notify` reaches the test window, not the real one).
+/// Show a desktop toast whose click focuses `tab_id`.
+///
+/// The Tauri notification plugin does not surface D-Bus actions, so Linux
+/// talks to `org.freedesktop.Notifications` through `notify-rust` directly.
+/// `wait_for_action` blocks until the toast is clicked or closed, hence the
+/// thread; a closed toast never emits.
+#[tauri::command]
+fn notify_clickable(
+    app: tauri::AppHandle,
+    title: String,
+    body: String,
+    tab_id: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        std::thread::spawn(move || {
+            let mut notification = notify_rust::Notification::new();
+            notification
+                .summary(&title)
+                .body(&body)
+                .appname("muis")
+                .action("default", "Show tab");
+            match notification.show() {
+                Ok(handle) => handle.wait_for_action(|action| {
+                    if action != "__closed" {
+                        let _ = app.emit("muis-focus-tab", serde_json::json!({ "tab_id": tab_id }));
+                    }
+                }),
+                Err(e) => log::warn!("desktop notification failed: {e}"),
+            }
+        });
+        Ok(())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (app, title, body, tab_id);
+        Err("click-to-focus needs the Linux notifications interface".to_string())
+    }
+}
+
 /// `MUIS_SOCKET_NAME` overrides the base name (the live smoke test sets it so
 /// it does not fight a real muis for the per-user socket).
 pub(crate) fn notify_socket_name() -> String {
@@ -478,13 +631,13 @@ fn list_subdirs(path: String, limit: usize) -> Vec<String> {
 }
 
 #[tauri::command]
-fn worker_spawn(pool: tauri::State<WorkerPool>, session_id: String) -> Result<(), String> {
+fn worker_spawn(pool: tauri::State<Backend>, session_id: String) -> Result<(), String> {
     pool.spawn_session(&session_id)
 }
 
 #[tauri::command]
 fn worker_send(
-    pool: tauri::State<WorkerPool>,
+    pool: tauri::State<Backend>,
     session_id: String,
     line: String,
 ) -> Result<(), String> {
@@ -492,7 +645,7 @@ fn worker_send(
 }
 
 #[tauri::command]
-fn worker_stop(pool: tauri::State<WorkerPool>, session_id: String) {
+fn worker_stop(pool: tauri::State<Backend>, session_id: String) {
     pool.stop_session(&session_id);
 }
 
@@ -637,6 +790,17 @@ fn snor_model_delete(id: String) -> Result<(), String> {
     snor_models::delete(&muis_core::paths::snor_models_dir(), &preset)
 }
 
+/// The frontend's answer to a forwarded UI request.
+#[tauri::command]
+fn ui_reply(
+    pool: tauri::State<Backend>,
+    id: u64,
+    ok: bool,
+    result: serde_json::Value,
+) -> Result<(), String> {
+    pool.ui_reply(id, ok, result)
+}
+
 /// NVIDIA + KWin explicit sync kills WebKitGTK's dmabuf fast path with
 /// "explicit sync is used, but no acquire point is set" (native Wayland
 /// only; XWayland never hits it). Fall back to shared-memory compositing
@@ -652,7 +816,92 @@ fn ensure_dmabuf_disabled() -> bool {
     }
 }
 
+/// `muis shell-integration install|uninstall|print [--shell NAME]`.
+///
+/// Returns `None` for a normal launch, so the window still starts.
+fn shell_integration_cli(mut args: impl Iterator<Item = String>) -> Option<i32> {
+    if args.next().as_deref() != Some("shell-integration") {
+        return None;
+    }
+    let mut command: Option<String> = None;
+    let mut shell: Option<shell_integration::Shell> = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--shell" => {
+                let Some(name) = args.next() else {
+                    eprintln!("muis: --shell needs a name");
+                    return Some(2);
+                };
+                shell = shell_integration::Shell::parse(&name);
+                if shell.is_none() {
+                    eprintln!("muis: unsupported shell: {name} (fish, zsh, bash)");
+                    return Some(2);
+                }
+            }
+            "-h" | "--help" => {
+                println!(
+                    "usage: muis shell-integration <install|uninstall|print> [--shell fish|zsh|bash]"
+                );
+                return Some(0);
+            }
+            other if command.is_none() => command = Some(other.to_string()),
+            other => {
+                eprintln!("muis: unexpected argument: {other}");
+                return Some(2);
+            }
+        }
+    }
+    let shell = shell.or_else(|| {
+        std::env::var("SHELL")
+            .ok()
+            .and_then(|s| shell_integration::Shell::parse(&s))
+    });
+    let Some(shell) = shell else {
+        eprintln!("muis: cannot tell the shell; pass --shell fish|zsh|bash");
+        return Some(2);
+    };
+    let home = match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home),
+        None => {
+            eprintln!("muis: HOME is not set");
+            return Some(2);
+        }
+    };
+    let result = match command.as_deref() {
+        Some("install") => shell_integration::install(&home, shell),
+        Some("uninstall") => shell_integration::uninstall(&home, shell),
+        Some("print") => {
+            print!("{}", shell_integration::snippet(shell));
+            return Some(0);
+        }
+        Some(other) => {
+            eprintln!("muis: unknown command: {other}");
+            return Some(2);
+        }
+        None => {
+            eprintln!("muis: shell-integration needs a command (install, uninstall, print)");
+            return Some(2);
+        }
+    };
+    match result {
+        Ok(files) => {
+            for file in files {
+                println!("{}", file.display());
+            }
+            Some(0)
+        }
+        Err(e) => {
+            eprintln!("muis: {e}");
+            Some(1)
+        }
+    }
+}
+
 fn main() {
+    // CLI modes exit before Tauri starts; a normal launch falls through.
+    if let Some(code) = shell_integration_cli(std::env::args().skip(1)) {
+        std::process::exit(code);
+    }
     if let Some(path) = logging::init() {
         log::info!("muis shell starting; log file: {}", path.display());
     }
@@ -686,6 +935,13 @@ fn main() {
             opencode_sessions,
             list_subdirs,
             open_url,
+            search_history,
+            set_taskbar_progress,
+            theme_packs,
+            list_ports,
+            worktree_create,
+            view_file,
+            notify_clickable,
             worker_spawn,
             worker_send,
             worker_stop,
@@ -700,7 +956,8 @@ fn main() {
             snor_read_doc,
             snor_models,
             snor_model_download,
-            snor_model_delete
+            snor_model_delete,
+            ui_reply
         ])
         .setup(|app| {
             log::info!(
@@ -726,7 +983,21 @@ fn main() {
 
             let handle = app.handle().clone();
             let sink: EventSink = Arc::new(move |event| handle.emit(WORKER_EVENT, &event).is_ok());
-            app.handle().manage(WorkerPool::new(sink, launch));
+            // Forwarded control requests go to the frontend, which owns tabs,
+            // scrollback and agent state; it answers via `ui_reply`.
+            let ui_handle = app.handle().clone();
+            let ui: backend::UiSink = Arc::new(move |id, op, args| {
+                let _ = ui_handle.emit(
+                    "muis-ui-request",
+                    serde_json::json!({ "id": id, "op": op, "args": args }),
+                );
+            });
+            app.handle().manage(Backend::connect(
+                sink,
+                ui,
+                launch.map(|WorkerLaunch(path)| path),
+                env_for_shell(),
+            ));
 
             // Snor stays unstarted until the panel asks for it; managing
             // the engine here only gives the commands a place to live.
@@ -746,6 +1017,27 @@ fn main() {
                 ClientRequest::AgentSession(req) => {
                     let _ = handle.emit("muis-agent-session", &req);
                 }
+                ClientRequest::AgentActivity(req) => {
+                    let _ = handle.emit("muis-agent-activity", &req);
+                }
+                ClientRequest::AgentState(req) => {
+                    let _ = handle.emit("muis-agent-state", &req);
+                }
+                ClientRequest::OpenUrl(req) => {
+                    let _ = handle.emit("muis-open-url", &req);
+                }
+                ClientRequest::ViewFile(req) => match viewer_url(&req.path) {
+                    // The pane already knows how to open a URL; a viewed file
+                    // is just one on the loopback viewer.
+                    Ok(url) => {
+                        if let Some(open) =
+                            muis_core::notify::OpenUrlRequest::new(&url, req.tab_id, req.session)
+                        {
+                            let _ = handle.emit("muis-open-url", &open);
+                        }
+                    }
+                    Err(e) => log::warn!("cannot view {}: {e}", req.path),
+                },
             }) {
                 log::warn!("notification endpoint unavailable ({socket}): {e}");
             }
@@ -783,6 +1075,42 @@ mod tests {
         assert!(OPENCODE_PLUGIN_SRC.contains("export default"));
         assert!(OPENCODE_PLUGIN_SRC.contains("id: \"muis\""));
         assert!(OPENCODE_PLUGIN_SRC.contains("setup("));
+    }
+
+    #[test]
+    fn opencode_plugin_exposes_the_browser_pane_tool() {
+        // The pane is driven from opencode through this tool; if the
+        // registration path changes, the feature silently disappears from
+        // the model's tool list, so lock the contract here.
+        assert!(OPENCODE_PLUGIN_SRC.contains("muis_open_url"));
+        assert!(OPENCODE_PLUGIN_SRC.contains("ctx.tool?.transform"));
+        assert!(OPENCODE_PLUGIN_SRC.contains("tools.add("));
+        assert!(OPENCODE_PLUGIN_SRC.contains("[\"open\", url]"));
+        // The tool must wait for the helper and say so when it fails: a
+        // fire-and-forget call reports success with no muis running.
+        assert!(OPENCODE_PLUGIN_SRC.contains("await runHelper("));
+        assert!(OPENCODE_PLUGIN_SRC.contains("Could not open"));
+        assert!(OPENCODE_PLUGIN_SRC.contains("failure ||"));
+        // A blanket shell on Windows lets cmd.exe split a URL at `&`; only
+        // .cmd/.bat shims may take the shell path, with quoted arguments.
+        assert!(OPENCODE_PLUGIN_SRC.contains("needsShell("));
+        assert!(OPENCODE_PLUGIN_SRC.contains("quoteForCmd("));
+        assert!(!OPENCODE_PLUGIN_SRC.contains("shell: process.platform == \"win32\""));
+    }
+
+    #[test]
+    fn opencode_plugin_reports_agent_state() {
+        // The tab's real state comes from these reports. If the plugin loses
+        // them the chrome silently falls back to the done-only heuristic, so
+        // lock the helper call and every state it emits.
+        assert!(OPENCODE_PLUGIN_SRC.contains("[\"report\", value, \"--agent\", \"opencode\"]"));
+        assert!(OPENCODE_PLUGIN_SRC.contains("reportState"));
+        for state in ["blocked", "working", "done"] {
+            assert!(
+                OPENCODE_PLUGIN_SRC.contains(&format!("state(\"{state}\"")),
+                "plugin must report {state}"
+            );
+        }
     }
 
     #[test]

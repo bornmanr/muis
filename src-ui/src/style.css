@@ -110,6 +110,10 @@ body{
 .session.drop-after{box-shadow:inset 0 -2px 0 var(--accent)}
 .session.drop-into{box-shadow:inset 0 0 0 2px var(--accent)}
 .newtab.settings{font-size:30px; line-height:1; padding:2px 10px}
+.newtab.pane-toggle{display:flex; align-items:center; justify-content:center; padding:6px 8px}
+.pane-toggle svg{fill:none; stroke:currentColor; stroke-width:1.5; stroke-linecap:round}
+.pane-toggle.on{color:var(--accent); background:#31363b}
+.pane-toggle.on:hover{color:var(--accent)}
 .tab.drop-before{box-shadow:inset 2px 0 0 var(--accent)}
 .tab.drop-after{box-shadow:inset -2px 0 0 var(--accent)}
 .row{display:flex; gap:8px}
@@ -131,6 +135,7 @@ body{
   background:#232629; border:1px solid var(--border-dark); border-bottom:none;
   border-radius:4px 4px 0 0; font-size:12.5px; cursor:pointer; white-space:nowrap; color:var(--dim);
   flex:0 1 180px; min-width:120px;
+  position:relative;
 }
 .tab.active{
   background:#31363b; color:#fff; border-color:var(--border-dark); box-shadow:inset 0 2px 0 var(--accent);
@@ -143,10 +148,31 @@ body{
 .newtab{border:1px solid transparent; background:transparent; color:var(--dim); border-radius:4px 4px 0 0; padding:7px 12px; cursor:pointer; flex:0 0 auto}
 .newtab:hover{color:#fff; background:#31363b}
 @keyframes pulse{50%{opacity:.25}}
+/* A pending completion keeps the tab green without animating: it is work
+   waiting for the user, not an alarm. */
 .tab.done{border-color:var(--green); box-shadow:inset 0 2px 0 var(--green)}
-.tab.done .t-dot{animation:pulse 1s infinite}
-.t-done{background:var(--green); color:#10210f; font-size:10px; font-weight:700; border-radius:3px; padding:0 5px; animation:pulse 1s infinite}
-.s-dot.notify{background:var(--green); box-shadow:0 0 10px var(--green); animation:pulse 1s infinite}
+.t-state{background:var(--green); color:#10210f; font-size:10px; font-weight:700; border-radius:3px; padding:0 5px}
+/* Unseen waits blink; once looked at the chip stays lit until the agent
+   resumes or the tab closes. */
+.t-state.unseen{animation:pulse 1s infinite}
+/* `blocked` is the only state that asks something of the user, so it reads
+   red instead of the completion green. */
+.t-state.blocked{background:var(--red); color:#fff}
+/* A blocked tab also gets a ring, so it reads across the tabbar before the
+   chip text is legible at a glance. */
+.tab.blocked{box-shadow:inset 0 0 0 1px var(--red)}
+.tab.blocked.active{box-shadow:inset 0 2px 0 var(--red)}
+/* OSC 9;4 progress: a thin bar on the tab's bottom edge. Indeterminate has
+   no width and pulses, so a stuck job still looks alive. */
+.t-progress{position:absolute; left:0; bottom:0; height:2px; background:var(--accent); border-radius:0 2px 0 0; pointer-events:none}
+.t-progress.error{background:var(--red)}
+.t-progress.indeterminate{width:100%; opacity:.5; animation:pulse 1.2s infinite}
+/* Sidebar: a fresh alert counts and pulses, one the user already looked at
+   only leaves a steady dot. */
+.s-dot.notify{background:var(--green); box-shadow:0 0 10px var(--green)}
+.s-dot.notify.unseen{animation:pulse 1s infinite}
+/* A session holding a blocked agent reads red regardless of unseen state. */
+.s-dot.notify.blocked{background:var(--red); box-shadow:0 0 10px var(--red)}
 .s-badge{background:var(--green); color:#10210f; font-size:10px; font-weight:700; border-radius:8px; padding:0 6px; margin-right:-4px}
 .term-wrap{flex:1; display:flex; min-height:0; background:var(--bg0); position:relative}
 .statusbar{
@@ -238,6 +264,43 @@ body{
 .session-error{color:var(--red); font-size:11.5px; padding:2px 0 4px}
 .sidepanel{width:300px; min-width:300px; background:var(--sidebar); border-left:1px solid var(--border-dark); flex-direction:column; overflow-y:auto; font-family:var(--uifont)}
 .sidepanel [data-panel-body]{flex:1; padding:8px}
+/* ---------- browser pane (right of the terminal) ---------- */
+.preview{
+  display:none; flex-direction:column; flex:0 0 auto; position:relative;
+  width:460px; min-width:320px; max-width:960px;
+  background:var(--bg0); border-left:1px solid var(--border-dark);
+  font-family:var(--uifont);
+}
+.preview-head{
+  display:flex; align-items:center; gap:6px; flex:0 0 auto;
+  height:32px; padding:0 6px; background:var(--bg2);
+  border-bottom:1px solid var(--border-dark);
+}
+.preview-btn{
+  flex:0 0 auto; width:24px; height:22px; padding:0; line-height:1;
+  background:transparent; border:1px solid transparent; border-radius:4px;
+  color:var(--dim); font-size:13px; cursor:pointer;
+}
+.preview-btn:hover{background:#434c53; border-color:var(--border); color:var(--fg)}
+.preview-url{
+  flex:1 1 auto; min-width:0; padding:3px 8px;
+  background:var(--bg1); border:1px solid var(--border-dark); border-radius:4px;
+  color:var(--fg); font-family:var(--uifont); font-size:12px;
+}
+.preview-url:focus{outline:none; border-color:var(--accent)}
+.preview-url.bad{border-color:var(--red)}
+.preview-body{flex:1 1 auto; min-height:0; position:relative; background:#fff}
+.preview-frame{position:absolute; inset:0; width:100%; height:100%; border:none; background:#fff}
+.preview-empty{
+  position:absolute; inset:0; display:flex; align-items:center; justify-content:center;
+  padding:24px; text-align:center; color:var(--dim); background:var(--bg0);
+  font-size:12px; line-height:1.5;
+}
+.preview-grip{
+  position:absolute; left:-3px; top:0; bottom:0; width:7px; z-index:2;
+  cursor:col-resize;
+}
+.preview-grip:hover{background:var(--accent); opacity:.4}
 @media(max-width:900px){ .sidebar{width:76px} .s-meta,.side-label span,.side-footer{display:none} .s-icon{margin:auto} }
 
 /* ---------- frameless window resize grips ---------- */
@@ -285,6 +348,16 @@ body{
 .palette-list{max-height:340px; overflow-y:auto}
 .palette-item{padding:8px 14px; font:13px var(--uifont); color:var(--fg); cursor:pointer}
 .palette-item.on{background:#2f353a}
+.palette-item.dim{color:var(--dim); cursor:default}
+/* ---------- needs-you inbox ---------- */
+.inbox-head{padding:10px 14px 6px; font:600 11px var(--uifont); letter-spacing:.08em; text-transform:uppercase; color:var(--dim)}
+.inbox-item{display:flex; align-items:center; gap:10px}
+.inbox-dot{width:8px; height:8px; border-radius:50%; flex:0 0 auto}
+.inbox-dot.blocked{background:var(--red); box-shadow:0 0 8px var(--red)}
+.inbox-dot.done{background:var(--green)}
+.inbox-name{flex:1 1 auto; overflow:hidden; text-overflow:ellipsis; white-space:nowrap}
+.inbox-where{color:var(--dim); font-size:12px; flex:0 0 auto}
+.inbox-age{color:var(--dim); font-size:12px; width:32px; text-align:right; flex:0 0 auto}
 /* ---------- statusbar segment options ---------- */
 .seg-opts{display:flex; flex-wrap:wrap; gap:4px 12px}
 .seg-opt{display:inline-flex; align-items:center; gap:4px; font-size:12px}
@@ -342,3 +415,37 @@ button.snor-chip:hover{border-color:var(--accent); color:var(--accent)}
 .snor-model-meta{font-size:11px; color:var(--dim)}
 .snor-model-row .btn{padding:4px 10px; flex:0 0 auto}
 .snor-model-progress{font-size:11px; color:var(--accent); font-variant-numeric:tabular-nums}
+/* ---------- browser-mode directory picker (muis-server) ---------- */
+.dirpicker-overlay{position:fixed; inset:0; z-index:30; display:flex; align-items:center; justify-content:center; background:rgba(0,0,0,.62)}
+.dirpicker{
+  background:#2b3035; color:var(--fg); border:1px solid var(--border); border-radius:6px;
+  box-shadow:0 18px 50px rgba(0,0,0,.6); width:min(560px,92vw); max-height:80vh;
+  display:flex; flex-direction:column; font-family:var(--uifont); font-size:12.5px;
+}
+.dirpicker-head{display:flex; align-items:center; gap:10px; padding:12px 14px; border-bottom:1px solid var(--border-dark)}
+.dirpicker-path{
+  flex:1; min-width:0; font-family:var(--font); font-size:12px; color:var(--dim);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis; direction:rtl; text-align:left;
+}
+.dirpicker-list{flex:1; overflow-y:auto; padding:6px; scrollbar-width:thin; scrollbar-color:#3a4045 transparent}
+.dirpicker-row{
+  display:block; width:100%; text-align:left; background:transparent; border:0; color:var(--fg);
+  font:12.5px var(--uifont); padding:7px 10px; border-radius:4px; cursor:pointer;
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.dirpicker-row:hover{background:#394147}
+.dirpicker-empty{padding:14px 10px; color:var(--dim); font-style:italic}
+.dirpicker-foot{display:flex; justify-content:flex-end; gap:8px; padding:10px 14px; border-top:1px solid var(--border-dark)}
+/* ---------- browser chrome: keep scrollbars dark (serve mode) ---------- */
+.xterm-viewport{scrollbar-width:thin; scrollbar-color:#3a4045 transparent}
+.xterm-viewport::-webkit-scrollbar{width:10px; background:transparent}
+.xterm-viewport::-webkit-scrollbar-thumb{background:#3a4045; border-radius:5px; border:2px solid #232629}
+.xterm-viewport::-webkit-scrollbar-thumb:hover{background:#4a5258}
+.xterm-viewport::-webkit-scrollbar-track{background:transparent}
+/* A pinned tab keeps a glyph and its chosen accent; it sorts to the front. */
+.tab .t-pin{font-size:10px; line-height:1; flex:0 0 auto; opacity:.85}
+/* A parked tab keeps its place and its scrollback but has no process. */
+.t-state.parked{background:var(--bg1); color:var(--dim); border:1px solid var(--border)}
+/* History hits are read-only and possibly from a closed session: dimmer
+   crumb, same row shape as the live results above them. */
+.r-item.history .r-crumb{color:var(--dim)}

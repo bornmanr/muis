@@ -127,7 +127,33 @@ export const THEMES: Record<string, ThemeSpec> = {
     green: "#a3be8c",
     promptPath: "#a3be8c",
   },
+  /** Veldmuis Dawn wallpaper + KDE accent (240,176,48). */
+  veldmuis: {
+    accent: "#f0b030",
+    accent2: "#e08040",
+    green: "#b8bb26",
+    promptPath: "#f0b030",
+  },
+  /** OpenCode's built-in `orng` palette (#EC5B2B). */
+  orng: {
+    accent: "#ec5b2b",
+    accent2: "#ee7948",
+    green: "#7fd88f",
+    promptPath: "#e5c07b",
+  },
 };
+
+/**
+ * Merge user theme packs (`~/.config/muis/themes/*.json`) into the built-ins.
+ * A pack may override a built-in name on purpose; invalid ones never reach
+ * here (the shell validates them).
+ */
+export function registerThemePacks(packs: Record<string, ThemeSpec>): void {
+  for (const [name, spec] of Object.entries(packs)) {
+    if (!name || !/^#[0-9a-f]{6}$/i.test(spec.accent)) continue;
+    THEMES[name] = spec;
+  }
+}
 
 export function themeNames(): string[] {
   return Object.keys(THEMES);

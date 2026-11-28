@@ -88,7 +88,7 @@ jobs:
         run: sudo apt-get install -y xvfb xauth imagemagick
       - name: Build shell, worker, and notify for the PTY smoke
         if: github.event_name == 'push' || needs.changes.outputs.native == 'true'
-        run: cargo build --locked -p muis-shell -p muis-worker -p muis-notify -p muis-agent
+        run: cargo build --locked -p muis-shell -p muis-daemon -p muis-worker -p muis-notify -p muis-agent
       - name: Run native Tauri PTY smoke under Xvfb
         if: github.event_name == 'push' || needs.changes.outputs.native == 'true'
         run: bash tests/e2e/live-x11.sh
@@ -97,6 +97,78 @@ jobs:
         with:
           name: muis-native-xvfb
           path: tests/e2e/artifacts/live-x11/
+
+  # The Windows path is browser mode only, so it is the same crates on a
+  # different target: type-check them so the cfg(windows) shims cannot rot.
+  windows-check:
+    needs: build-ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-windows
+      - uses: actions/download-artifact@v6
+        with:
+          name: ui-dist
+          path: src-ui/dist
+      - run: >
+          cargo check --locked --target x86_64-pc-windows-gnu
+          -p muis-core -p muis-worker -p muis-notify -p muis-agent -p muis-server
+
+  # The JavaScript host is the fallback for machines that refuse to start
+  # freshly compiled binaries; it must stay green even though it is not the
+  # artifact we ship on Linux.
+  node-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: node-host/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y build-essential
+      - run: npm ci
+        working-directory: node-host
+      - run: npm test
+        working-directory: node-host
+
+  # Both browser hosts must answer one protocol. Run the same contract tests
+  # against the Rust binary and the Node script so neither can drift silently.
+  parity:
+    needs: build-ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: rust-parity
+      - uses: actions/download-artifact@v6
+        with:
+          name: ui-dist
+          path: src-ui/dist
+      - run: cargo build -p muis-server
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: tests/parity/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install -y build-essential
+      # The Node host imports node-pty, which builds from source on Linux.
+      - run: npm ci
+        working-directory: node-host
+      - run: npm ci
+        working-directory: tests/parity
+      - name: Run the same contract tests against both hosts
+        working-directory: tests/parity
+        env:
+          MUIS_RUST_BIN: ${{ github.workspace }}/target/debug/muis-server
+        run: npm test
 
   browser-e2e:
     needs: build-ui

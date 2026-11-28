@@ -212,7 +212,6 @@ pub fn delete(dir: &Path, preset: &Preset) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
     use std::net::TcpListener;
 
     fn temp_dir(name: &str) -> PathBuf {

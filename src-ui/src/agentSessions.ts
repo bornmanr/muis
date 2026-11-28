@@ -92,6 +92,27 @@ export function isOpencodeCommand(cmd: string | null | undefined): boolean {
   return prog === "opencode";
 }
 
+/**
+ * The tab a notification or activity report belongs to.
+ *
+ * The opencode server plugin runs inside the shared `opencode serve`
+ * process, so the `MUIS_TAB_ID` it inherits names whichever tab started that
+ * server — often long gone. The session id it carries is authoritative, so
+ * that wins; the tab id is only a fallback for hooks that run in the tab's
+ * own pty (Codex, Claude, Aider).
+ */
+export function tabForReport(
+  workspaces: ReadonlyArray<Workspace>,
+  tabId: string | null | undefined,
+  session: string | null | undefined,
+): Tab | undefined {
+  const tabs = workspaces.flatMap((w) => w.tabs);
+  const byId = tabId ? tabs.find((t) => t.id === tabId) : undefined;
+  if (!validSessionId(session)) return byId;
+  if (byId?.agentSession === session) return byId;
+  return tabs.find((t) => t.agentSession === session) ?? byId;
+}
+
 export type AgentReportResult = "ignored" | "latched" | "cleared";
 
 /**
@@ -171,6 +192,20 @@ export function pickSessionByTitle(
 /** The command that resumes one exact opencode session. */
 export function opencodeResume(id: string): string {
   return `opencode --session ${id}`;
+}
+
+/**
+ * True when a shell-reported command is the resume line muis injected while
+ * restoring a tab. Starting it is not new work by the user: the tab is
+ * picking its session back up and must keep its waiting mark.
+ */
+export function isInjectedResume(
+  injected: string | null | undefined,
+  cmd: string | null | undefined,
+): boolean {
+  const a = injected?.trim();
+  const b = cmd?.trim();
+  return !!a && a === b;
 }
 
 /**

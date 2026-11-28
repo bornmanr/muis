@@ -60,6 +60,27 @@ Legend: `[x]` settled+locked · `[~]` decided, needs test · `[ ]` open.
 - [x] Snor `/todos` and `/sessions` read the opencode index pushed by
       the muis plugin (`todo.updated` -> `muis-agent --todo-done/--todo-total`)
 
+## Queue (agreed, in order)
+
+- [ ] D12b: daemon forwards UI verbs (`new-tab`, `focus`, `capture`, `inbox`)
+      to the attached window and correlates the reply by id.
+- [x] D13: `muis mcp` mapping capture/focus/view/open_url onto the same verbs.
+- [~] D10 retired: the pane is an iframe, so the same-origin policy forbids
+      scripting it (a dev server on another port is another origin). Use
+      Playwright or chrome-devtools MCP for browser automation instead; a
+      CDP-driven pane would be a separate project.
+- [ ] P2 tail: replay buffered output on attach, then scrollback to disk with
+      retention and cross-session search (needs the P2 hand test first).
+- [x] Auto-release: `auto-release` runs at 12:00 Africa/Johannesburg
+      (10:00 UTC) and, when main has commits since the last tag and main CI is
+      green, opens one `chore: release vX.Y.Z` pull request that bumps
+      `crates/muis-shell/tauri.conf.json`. `tag-release` then dispatches the
+      release workflow once main is green, because a tag pushed with
+      `GITHUB_TOKEN` would not start one. Veldmuis's own release watch picks
+      the signed release up afterwards.
+- [ ] P4: shell-integration installer, documented config + theme packs,
+      worktree-per-tab, task launcher, memory conventions.
+
 ## To build (in suggested order)
 
 - [ ] Nothing open here.
@@ -80,6 +101,6 @@ Legend: `[x]` settled+locked · `[~]` decided, needs test · `[ ]` open.
 
 Parked until the terminal itself is polished. See `docs/deferred.md`:
 
-- Snor follow-ups (plan: `docs/snor-plan.md`): model downloads,
-  conversation persistence, tools
+- Snor follow-ups (plan: `docs/snor-plan.md`): model-chosen tools and
+  the unload/idle policy
 - neofetch/fastfetch branding

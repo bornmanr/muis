@@ -1,4 +1,4 @@
-import { Terminal, type ILinkHandler } from "xterm";
+import { Terminal, type ILink, type ILinkHandler } from "xterm";
 import "xterm/css/xterm.css";
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
@@ -7,7 +7,16 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { SessionStore, newTabCwd, type Tab, type Workspace } from "./sessions";
-import { xtermTheme, colorFor, sessionColorMap, applyTheme, themeNames, MUIS_THEME } from "./theme";
+import {
+  xtermTheme,
+  colorFor,
+  sessionColorMap,
+  applyTheme,
+  registerThemePacks,
+  themeNames,
+  MUIS_THEME,
+  type ThemeSpec,
+} from "./theme";
 import { defaultConfig, configFromJSON, clampScrollback, bellAction, effectiveFontSize, segmentVisible, themeForWorkspace, clampSnorContext, clampSnorPanelWidth, type AppConfig } from "./config";
 import { clampIndex, filterCommands, type Command } from "./commands";
 import { QueryHistory } from "./history";
@@ -21,9 +30,15 @@ import { CommandTracker, tabLabel as tabLabelOf } from "./commandbar";
 import { shouldToastOnFinish } from "./finish";
 import { collectMatches, type SearchHit, type SearchScope, type SearchableTab } from "./searchall";
 import { resolveShortcut } from "./shortcuts";
-import { DoneTracker } from "./done";
+import { DoneTracker, sidebarAttention, tabAttentionLabel, type Attention } from "./done";
+import { AgentStateTracker, agentLabel, isAgentState, stateChip, type AgentState } from "./agentState";
+import { shouldPark } from "./park";
+import { sessionPayload, tailLines, trimTrailingBlank } from "./controlops";
+import { opencodeCommand, tabTitleFor } from "./agentTab";
 import { NotifyRouter, notifyEventFromCli, notifyEventFromCommand, type CliNotify } from "./notify";
 import {
+  isInjectedResume,
+  tabForReport,
   applyAgentReport,
   dirsCompatible,
   isOpencodeTitle,
@@ -39,8 +54,17 @@ import { RestorePump } from "./restore";
 import { expandHome, shortPath as shortPathOf } from "./paths";
 import { clockText } from "./clock";
 import { shouldFocusTerminal } from "./focus";
+import { clampPreviewWidth, defaultPreviewWidth, normalizeUrl } from "./browser";
 import muisIcon from "./assets/muis.png";
 import type { UiToWorker, WorkerToUi } from "./ipc";
+import {
+  IS_SERVE,
+  WsTransport,
+  notifyDesktop,
+  onServeEvent,
+  pickDirectoryServe,
+  rpc,
+} from "./serve";
 import "./style.css";
 
 /**
@@ -54,17 +78,28 @@ import "./style.css";
 
 const IN_TAURI = "__TAURI_INTERNALS__" in window;
 
+/**
+ * Whether a real backend is present: the Tauri window and muis-server both
+ * own ptys, only the transport differs (`shellCall` vs HTTP + WebSocket).
+ */
+const BACKEND = IN_TAURI || IS_SERVE;
+
+/** Run one shell command on whichever backend is present. */
+function shellCall<T>(name: string, args: Record<string, unknown> = {}): Promise<T> {
+  return IS_SERVE ? rpc<T>(name, args) : invoke<T>(name, args);
+}
+
 /** Set once at init from the shell; true for `muis --testmode`. */
 let testModeActive = false;
 
 function reportDebugStage(stage: string, detail: unknown = undefined): void {
-  if (!IN_TAURI) return;
-  void invoke("debug_report", {
+  if (!BACKEND) return;
+  void shellCall("debug_report", {
     json: JSON.stringify({ stage, detail }),
   }).catch(() => {});
 }
 
-if (IN_TAURI) {
+if (BACKEND) {
   reportDebugStage("frontend-module-loaded");
   window.addEventListener("error", (event) => {
     reportDebugStage("frontend-error", String(event.message));
@@ -98,9 +133,44 @@ if (IN_TAURI) {
   });
 }
 
-/** Best-effort OS toast; no-op outside Tauri or without permission. */
-async function sendDesktopNotification(title: string, body: string): Promise<void> {
+/** Focus a tab by id, from a notification click. */
+function focusTabById(tabId: string): void {
+  for (let wi = 0; wi < store.workspaces.length; wi++) {
+    const ws = store.workspaces[wi];
+    const ti = ws.tabs.findIndex((t) => t.id === tabId);
+    if (ti < 0) continue;
+    store.current = wi;
+    ws.active = ti;
+    renderAll();
+    focusActiveTerminalOnSelect();
+    return;
+  }
+}
+
+/**
+ * Best-effort OS toast; no-op outside Tauri or without permission. With a
+ * `tabId`, clicking the toast focuses that tab: the browser host uses the
+ * Notification API's onclick, the native window asks the shell to show it so
+ * the D-Bus action comes back as an event.
+ */
+async function sendDesktopNotification(
+  title: string,
+  body: string,
+  tabId?: string,
+): Promise<void> {
+  if (IS_SERVE) {
+    notifyDesktop(title, body, tabId ? () => focusTabById(tabId) : undefined);
+    return;
+  }
   if (!IN_TAURI) return;
+  if (tabId) {
+    try {
+      await invoke("notify_clickable", { title, body, tabId });
+      return;
+    } catch {
+      /* older shell or no notification daemon: fall back below */
+    }
+  }
   try {
     const { isPermissionGranted, requestPermission, sendNotification } = await import(
       "@tauri-apps/plugin-notification"
@@ -161,7 +231,17 @@ class EchoTransport implements Transport {
 }
 
 let store = new SessionStore();
-const client = new WorkerClient(IN_TAURI ? new TauriTransport() : new EchoTransport());
+const client = new WorkerClient(
+  IN_TAURI ? new TauriTransport() : IS_SERVE ? new WsTransport() : new EchoTransport(),
+);
+
+/** A `muis-agent-activity` report routed from the shell. */
+interface CliAgentActivity {
+  kind?: string;
+  state?: string;
+  tab_id?: string | null;
+  session?: string | null;
+}
 
 /** A `muis-agent session` report routed from the shell. */
 interface CliAgentSession {
@@ -183,18 +263,42 @@ interface AgentTodoInfo {
 }
 const agentTodoIndex = new Map<string, AgentTodoInfo>();
 
+/** A `muis-agent open` request forwarded by the shell. */
+interface CliOpenUrl {
+  kind?: string;
+  url: string;
+  tab_id?: string | null;
+  session?: string | null;
+}
+
+/** A `muis-agent report` forwarded by the shell. */
+interface CliAgentState {
+  kind?: string;
+  state?: string;
+  tab_id?: string | null;
+  session?: string | null;
+  agent?: string | null;
+  model?: string | null;
+}
+
 /** Tabs whose restore launch already ran this session. */
 const agentLaunched = new Set<string>();
+/** Resume line injected per tab, so the shell's cmd-start for it is ignored. */
+const restoreCommands = new Map<string, string>();
 /** opencode's session list is per directory; fetch once per launch. */
 const opencodeSessionsCache = new Map<string, Promise<AgentSessionInfo[]>>();
 let saveTimer: number | undefined;
 let lastSaved = "";
+/** Tabs whose pty was parked: the tab stays, the process is gone. */
+const parkedTabs = new Set<string>();
+/** Last keystroke per tab, for the parking policy. */
+const lastInputAt = new Map<string, number>();
 /** Tabs that have produced any pty output, and callbacks waiting for it. */
 const sawOutput = new Set<string>();
 const outputWaiters = new Map<string, () => void>();
 
 function scheduleSave(): void {
-  if (!IN_TAURI || testModeActive) return;
+  if (!BACKEND || testModeActive) return;
   window.clearTimeout(saveTimer);
   saveTimer = window.setTimeout(() => {
     void saveNow();
@@ -202,31 +306,41 @@ function scheduleSave(): void {
 }
 
 async function saveNow(): Promise<void> {
-  if (!IN_TAURI || testModeActive) return;
+  if (!BACKEND || testModeActive) return;
   const json = store.toJSON();
   if (json === lastSaved) return;
   lastSaved = json;
   try {
-    await invoke("sessions_save", { json });
+    await shellCall("sessions_save", { json });
   } catch {
     /* best effort: a lost save must never break the terminal */
   }
 }
 
 // `muis-notify` clients reach the shell over a local socket; the shell
-// forwards each request here as a `muis-notify` event.
-if (IN_TAURI) {
-  void listen<CliNotify>("muis-notify", (e) => handleNotifyRequest(e.payload)).catch((e: unknown) => {
+// forwards each request as an event. Browser mode gets the same events over
+// the page's WebSocket, so only the subscription differs.
+function subscribe<T>(event: string, handler: (payload: T) => void): void {
+  if (IS_SERVE) {
+    onServeEvent(event, (payload) => handler(payload as T));
+    return;
+  }
+  if (!IN_TAURI) return;
+  void listen<T>(event, (e) => handler(e.payload)).catch((e: unknown) => {
     const w = window as unknown as { __muisErrors?: string[] };
     w.__muisErrors ??= [];
-    w.__muisErrors.push(`notify-listen failed: ${String(e)}`);
-  });
-  void listen<CliAgentSession>("muis-agent-session", (e) => handleAgentSession(e.payload)).catch((e: unknown) => {
-    const w = window as unknown as { __muisErrors?: string[] };
-    w.__muisErrors ??= [];
-    w.__muisErrors.push(`agent-listen failed: ${String(e)}`);
+    w.__muisErrors.push(`${event}-listen failed: ${String(e)}`);
   });
 }
+
+subscribe<CliNotify>("muis-notify", handleNotifyRequest);
+subscribe<CliAgentSession>("muis-agent-session", handleAgentSession);
+subscribe<CliAgentActivity>("muis-agent-activity", handleAgentActivity);
+subscribe<CliAgentState>("muis-agent-state", handleAgentState);
+subscribe<CliOpenUrl>("muis-open-url", handleOpenUrl);
+subscribe<{ tab_id?: string }>("muis-focus-tab", (e) => {
+  if (e?.tab_id) focusTabById(e.tab_id);
+});
 
 /** View options; loaded from disk in init, edited in the settings dialog. */
 let cfg: AppConfig = defaultConfig();
@@ -257,7 +371,7 @@ function liveTestCommand(): Promise<string | null> {
 async function defaultShell(): Promise<string> {
   if (shellCache) return shellCache;
   try {
-    shellCache = await invoke<string>("default_shell");
+    shellCache = await shellCall<string>("default_shell");
   } catch {
     shellCache = "/bin/sh";
   }
@@ -407,7 +521,7 @@ newTabBtn.addEventListener("click", () => {
   const ws = store.currentWorkspace();
   if (ws) addShellTab(ws);
 });
-const gearBtn = el("button", "newtab settings", "⚙");
+const gearBtn = el("button", "newtab settings", "⚙") as HTMLButtonElement;
 gearBtn.title = "Settings (ctrl + ,)";
 gearBtn.addEventListener("click", () => openSettings());
 /** Snor mouse indicator next to the settings gear: highlighted when loaded. */
@@ -423,14 +537,61 @@ snorBtn.innerHTML =
   "</svg>";
 snorBtn.addEventListener("click", () => toggleSnor());
 snorBtn.dataset.state = "stopped";
-tabbar.append(newTabBtn, tabScroller, snorBtn, gearBtn);
+
+const paneBtn = document.createElement("button");
+paneBtn.className = "newtab pane-toggle";
+paneBtn.title = "Browser pane (ctrl+shift+b)";
+paneBtn.setAttribute("aria-label", "Browser pane");
+paneBtn.append(paneIcon());
+paneBtn.addEventListener("click", () => togglePreview());
+tabbar.append(newTabBtn, tabScroller, paneBtn, snorBtn, gearBtn);
 const termWrap = document.createElement("div");
 termWrap.className = "term-wrap";
 
 const statusbar = document.createElement("div");
 statusbar.className = "statusbar";
 center.append(tabbar, termWrap, statusbar);
-mainRow.append(sidebar, center);
+
+// Browser pane: docked to the right of the terminal, empty until a URL is
+// opened by the user or by an agent (`muis-agent open`). It is a plain
+// iframe, so the pane works identically in the native shell and in
+// `muis serve`; sites that refuse framing get the "open externally" button.
+const previewSlot = document.createElement("div");
+previewSlot.className = "preview";
+previewSlot.style.display = "none";
+const previewGrip = el("div", "preview-grip");
+previewGrip.title = "Drag to resize, double-click to reset";
+const previewHead = document.createElement("div");
+previewHead.className = "preview-head";
+const previewReload = el("button", "preview-btn", "↻") as HTMLButtonElement;
+previewReload.title = "Reload";
+const previewUrlInput = document.createElement("input");
+previewUrlInput.className = "preview-url";
+previewUrlInput.type = "text";
+previewUrlInput.spellcheck = false;
+previewUrlInput.placeholder = "http://localhost:5173";
+previewUrlInput.setAttribute("aria-label", "Browser URL");
+const previewExternal = el("button", "preview-btn", "↗") as HTMLButtonElement;
+previewExternal.title = "Open in the system browser";
+const previewClose = el("button", "preview-btn", "×") as HTMLButtonElement;
+previewClose.title = "Close browser pane (ctrl+shift+b)";
+previewHead.append(previewReload, previewUrlInput, previewExternal, previewClose);
+const previewBody = document.createElement("div");
+previewBody.className = "preview-body";
+const previewFrame = document.createElement("iframe");
+previewFrame.className = "preview-frame";
+previewFrame.title = "Browser preview";
+previewFrame.setAttribute(
+  "sandbox",
+  "allow-scripts allow-same-origin allow-forms allow-popups allow-modals allow-downloads",
+);
+previewFrame.setAttribute("referrerpolicy", "no-referrer");
+const previewEmpty = el("div", "preview-empty");
+previewEmpty.textContent =
+  "No page yet. Type a URL above, or let an agent open one with muis_open_url.";
+previewBody.append(previewEmpty, previewFrame);
+previewSlot.append(previewGrip, previewHead, previewBody);
+mainRow.append(sidebar, center, previewSlot);
 
 const panelSlot = document.createElement("div");
 panelSlot.className = "sidepanel";
@@ -545,7 +706,7 @@ function fitShown(sessionId: string, tab: Tab, view: TabView): void {
         if (dims.cols !== view.term.cols || dims.rows !== view.term.rows) {
           view.term.resize(dims.cols, dims.rows);
         }
-        if (IN_TAURI) {
+        if (BACKEND) {
           void client.resize(sessionId, tab.id, view.term.cols, view.term.rows).catch(() => {});
         }
         return;
@@ -579,6 +740,73 @@ function beep(): void {
   } catch {
     /* no audio device */
   }
+}
+
+/** Spawn (or respawn) a tab's pty and pipe its output into the view. */
+function spawnTabPty(sessionId: string, tab: Tab, term: Terminal): void {
+  if (!BACKEND) return;
+  activity.spawnedAt.set(tab.id, Date.now());
+    void (async () => {
+      try {
+        const shell = await defaultShell();
+        renderCommandHead(tab.id);
+        const testCommand = await liveTestCommand();
+        await client.spawnTab(
+          sessionId,
+          tab.id,
+          shell,
+          tab.cwd,
+          80,
+          24,
+          (data) => {
+            activity.lastOutputAt.set(tab.id, Date.now());
+            sawOutput.add(tab.id);
+            outputWaiters.get(tab.id)?.();
+            term.write(data);
+            observeOsc(sessionId, tab, data);
+            armIdleFallback(tab.id);
+            if (testCommand && !liveTestCommandSent.has(tab.id)) {
+              liveTestCommandSent.add(tab.id);
+              // Wait until the shell has emitted its first prompt/banner
+              // before exercising the exact UI -> worker -> PTY input path.
+              window.setTimeout(() => {
+                trackInput(tab.id, `${testCommand}\n`, false);
+                void client
+                  .write(sessionId, tab.id, enc.encode(`${testCommand}\n`))
+                  .catch(() => {});
+              }, 1000);
+            }
+          },
+          (code) => {
+            // A parked pty exits on purpose: keep the tab and its scrollback.
+            if (parkedTabs.has(tab.id)) {
+              renderTabs();
+              renderSessions();
+              return;
+            }
+            activity.exited.add(tab.id);
+            term.writeln(`\r\n[process exited${code === null ? "" : ` (${code})`}]`);
+            if (!isTabVisible(tab.id)) {
+              doneTabs.mark(tab.id);
+            }
+            renderTabs();
+            renderSessions();
+            updateWindowTitle();
+            // Deferred so the view's own exit callback finishes first.
+            window.setTimeout(() => dropSessionIfLastTab(sessionId, tab.id), 0);
+          },
+        );
+        // The pty exists now. The fit that ran when the tab was created may
+        // have raced the spawn and been dropped by the worker, leaving the
+        // pty at the default size; size it to the real surface here too.
+        const spawned = views.get(tab.id);
+        if (spawned && spawned.box.classList.contains("active")) {
+          fitShown(sessionId, tab, spawned);
+        }
+      } catch (e) {
+        term.writeln(`\r\n[failed to spawn pty: ${String(e)}]`);
+      }
+  })();
 }
 
 function ensureView(sessionId: string, tab: Tab): TabView {
@@ -615,12 +843,69 @@ function ensureView(sessionId: string, tab: Tab): TabView {
   term.options.linkHandler = {
     activate: (_event: MouseEvent, text: string) => {
       if (!/^https?:\/\//.test(text)) return;
-      if (IN_TAURI) void invoke("open_url", { url: text }).catch(() => {});
+      if (BACKEND) void shellCall("open_url", { url: text }).catch(() => {});
       else window.open(text, "_blank", "noopener");
     },
     hover: () => {},
     leave: () => {},
   } as ILinkHandler;
+
+  // Plain-text links: agent output is full of URLs and `path:line` refs, and
+  // OSC 8 is rare. Ctrl+click opens (or copies a path); a bare click does
+  // nothing, so selecting text still works.
+  term.registerLinkProvider({
+    provideLinks(y, callback) {
+      const line = term.buffer.active.getLine(y - 1);
+      if (!line) {
+        callback(undefined);
+        return;
+      }
+      const text = line.translateToString(true);
+      const found: ILink[] = [];
+      for (const match of text.matchAll(TEXT_LINK_RE)) {
+        const start = (match.index ?? 0) + 1;
+        const value = match[0];
+        found.push({
+          range: { start: { x: start, y }, end: { x: start + value.length - 1, y } },
+          text: value,
+          activate: (event: MouseEvent) => {
+            if (!event.ctrlKey && !event.metaKey) return;
+            if (event.shiftKey) void copyText(pathWithCwd(tab.id, value));
+            else openTextLink(tab.id, value);
+          },
+        });
+      }
+      callback(found.length > 0 ? found : undefined);
+    },
+  });
+
+  // Paste guard: a multi-line paste into a TUI agent submits line by line,
+  // and pasting into an approval prompt can approve something unread. Both
+  // are worth one confirm; a plain single-line paste is untouched.
+  surface.addEventListener(
+    "paste",
+    (e) => {
+      const text = e.clipboardData?.getData("text/plain") ?? "";
+      if (!text) return;
+      const blocked = agentStates.stateOf(tab.id, Date.now()) === "blocked";
+      if (blocked) {
+        if (!window.confirm("This tab is waiting for an approval. Paste into it anyway?")) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+        return;
+      }
+      const multiline = /[\r\n]/.test(text.trim());
+      if (multiline && !term.modes.bracketedPasteMode) {
+        const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0).length;
+        if (!window.confirm(`Paste ${lines} lines? Each line may run on its own.`)) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }
+    },
+    true,
+  );
 
   // Bell: no-op, a brief visual flash, an audible beep, or both.
   term.onBell(() => {
@@ -645,7 +930,7 @@ function ensureView(sessionId: string, tab: Tab): TabView {
       try {
         const text = await navigator.clipboard.readText();
         if (!text) return;
-        if (IN_TAURI) void client.write(sessionId, tab.id, enc.encode(text)).catch(() => {});
+        if (BACKEND) void client.write(sessionId, tab.id, enc.encode(text)).catch(() => {});
         else term.write(text);
       } catch {
         /* clipboard read blocked */
@@ -664,63 +949,8 @@ function ensureView(sessionId: string, tab: Tab): TabView {
     /* canvas renderer stays active */
   }
 
-  if (IN_TAURI) {
-    activity.spawnedAt.set(tab.id, Date.now());
-    void (async () => {
-      try {
-        const shell = await defaultShell();
-        renderCommandHead(tab.id);
-        const testCommand = await liveTestCommand();
-        await client.spawnTab(
-          sessionId,
-          tab.id,
-          shell,
-          tab.cwd,
-          80,
-          24,
-          (data) => {
-            activity.lastOutputAt.set(tab.id, Date.now());
-            sawOutput.add(tab.id);
-            outputWaiters.get(tab.id)?.();
-            term.write(data);
-            observeOsc(sessionId, tab, data);
-            armIdleFallback(tab.id);
-            if (testCommand && !liveTestCommandSent.has(tab.id)) {
-              liveTestCommandSent.add(tab.id);
-              // Wait until the shell has emitted its first prompt/banner
-              // before exercising the exact UI -> worker -> PTY input path.
-              window.setTimeout(() => {
-                trackInput(tab.id, `${testCommand}\n`);
-                void client
-                  .write(sessionId, tab.id, enc.encode(`${testCommand}\n`))
-                  .catch(() => {});
-              }, 1000);
-            }
-          },
-          (code) => {
-            activity.exited.add(tab.id);
-            term.writeln(`\r\n[process exited${code === null ? "" : ` (${code})`}]`);
-            if (!isTabVisible(tab.id)) {
-              doneTabs.mark(tab.id);
-            }
-            renderTabs();
-            renderSessions();
-            updateWindowTitle();
-            // Deferred so the view's own exit callback finishes first.
-            window.setTimeout(() => dropSessionIfLastTab(sessionId, tab.id), 0);
-          },
-        );
-        // The pty exists now. The fit that ran when the tab was created may
-        // have raced the spawn and been dropped by the worker, leaving the
-        // pty at the default size; size it to the real surface here too.
-        const spawned = views.get(tab.id);
-        if (spawned && spawned.box.classList.contains("active")) {
-          fitShown(sessionId, tab, spawned);
-        }
-      } catch (e) {
-        term.writeln(`\r\n[failed to spawn pty: ${String(e)}]`);
-      }
-    })();
+  if (BACKEND) {
+    spawnTabPty(sessionId, tab, term);
     term.onData((data) => {
       trackInput(tab.id, data);
       void client.write(sessionId, tab.id, enc.encode(data));
@@ -790,9 +1020,47 @@ function observeOsc(sessionId: string, tab: Tab, data: Uint8Array): void {
       const st = commandTracker.state(tabNow.id);
       const cmd = ev.cmd || st.input.trim() || currentInputLine(tabNow.id);
       commandTracker.onCmdStart(tabNow.id, cmd);
+      reportDebugStage("cmd-start", { tab: tabNow.id, cmd });
+      // A new command owns no old progress.
+      if (tabProgress.delete(tabNow.id)) {
+        pushTaskbarProgress(null);
+        changed = true;
+      }
+      // A new command means the previous completion is handled — unless the
+      // tab is owned by an agent. There the mark belongs to the agent and only
+      // a reply (`muis-notify --running`) or closing the tab may drop it: the
+      // resume line muis types during restore, and the prompt text some shells
+      // report as a command start, must not.
+      if (isInjectedResume(restoreCommands.get(tabNow.id), cmd)) {
+        restoreCommands.delete(tabNow.id);
+      } else if (doneTabs.has(tabNow.id) && !tabNow.agentSession) {
+        doneTabs.clear(tabNow.id);
+        reportDebugStage("attention-cleared", { tab: tabNow.id, reason: "command" });
+        changed = true;
+      }
       renderCommandHead(tabNow.id);
     } else if (ev.type === "cmd-end") {
+      if (tabProgress.delete(tabNow.id)) {
+        pushTaskbarProgress(null);
+        changed = true;
+      }
       finishCommand(tabNow.id, ev.exit);
+    } else if (ev.type === "progress") {
+      // OSC 9;4, emitted by long builds and by agents that report progress.
+      if (ev.state === 0) {
+        tabProgress.delete(tabNow.id);
+        pushTaskbarProgress(null);
+      } else {
+        tabProgress.set(tabNow.id, { state: ev.state, percent: ev.percent });
+        // The taskbar has no indeterminate bar; hide it rather than lie.
+        pushTaskbarProgress(ev.percent === null ? null : ev.percent / 100);
+      }
+      changed = true;
+    } else if (ev.type === "agent-state") {
+      // OSC 777 fallback for agents that cannot run `muis-agent`.
+      if (isAgentState(ev.state) && applyAgentState(tabNow, ev.state, null, null, null)) {
+        changed = true;
+      }
     } else if (ev.type === "notify") {
       // Terminal agents report completion with OSC 9/777/99 (or the
       // muis-notify CLI). Badge the tab when the user was not looking at
@@ -823,7 +1091,7 @@ function closeTab(sessionId: string, tabId: string): void {
   }
   const view = views.get(tabId);
   if (view) {
-    if (IN_TAURI) {
+    if (BACKEND) {
       void client.kill(sessionId, tabId).catch(() => {});
     }
     view.ro?.disconnect(); view.term.dispose();
@@ -849,7 +1117,7 @@ function closeSession(w: Workspace): void {
   if (busy && !window.confirm(`Close session "${w.name}"? A process is still running.`)) return;
   for (const t of w.tabs) {
     // Background sessions have no view yet; still tear down their pty.
-    if (IN_TAURI) {
+    if (BACKEND) {
       void client.kill(w.id, t.id).catch(() => {});
     }
     const view = views.get(t.id);
@@ -862,7 +1130,7 @@ function closeSession(w: Workspace): void {
     forgetTab(activity, t.id);
     forgetTabState(t.id);
   }
-  if (IN_TAURI) void client.stopSession(w.id).catch(() => {});
+  if (BACKEND) void client.stopSession(w.id).catch(() => {});
   const idx = store.workspaces.findIndex((x) => x.id === w.id);
   if (idx >= 0) store.removeWorkspace(idx);
   renderAll();
@@ -880,7 +1148,7 @@ function dropSessionIfLastTab(sessionId: string, tabId: string): void {
   if (!ws) return;
   const isLast = ws.tabs.length === 1 && ws.tabs[0]?.id === tabId;
   if (!isLast) return;
-  if (IN_TAURI) {
+  if (BACKEND) {
     void client.stopSession(sessionId).catch(() => {});
   }
   const view = views.get(tabId);
@@ -908,6 +1176,29 @@ function el(tag: string, cls: string, text?: string): HTMLElement {
   return e;
 }
 
+/**
+ * Toolbar icon for the browser pane: a window split into terminal and page.
+ * Drawn rather than typed so it renders the same in every font fallback.
+ */
+function paneIcon(): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("width", "16");
+  svg.setAttribute("height", "16");
+  svg.setAttribute("aria-hidden", "true");
+  const frame = document.createElementNS(ns, "rect");
+  frame.setAttribute("x", "1.75");
+  frame.setAttribute("y", "2.75");
+  frame.setAttribute("width", "12.5");
+  frame.setAttribute("height", "10.5");
+  frame.setAttribute("rx", "2");
+  const split = document.createElementNS(ns, "path");
+  split.setAttribute("d", "M9.25 2.75v10.5");
+  svg.append(frame, split);
+  return svg;
+}
+
 let appliedTheme: string | null = null;
 /** Apply the current workspace's accent theme (chrome + terminals). */
 function applyWorkspaceTheme(): void {
@@ -925,9 +1216,13 @@ function renderAll(): void {
   // A session with no tabs is a valid state: it shows only the + tab
   // button and no terminal, and is kept until the user closes the session
   // or exits its last process. New sessions open a tab in addSession.
-  // Looking at a tab acknowledges its finished command.
+  // Looking at a tab acknowledges its completion without dropping it: the
+  // tab stays marked until the user works in it (input or next command).
   const active = ws?.tabs[ws.active];
-  if (active) doneTabs.clear(active.id);
+  if (active) doneTabs.see(active.id);
+  // Selecting a parked tab brings its process back, then the restored agent
+  // session resumes inside it. Never on init: renderAll runs before the pump.
+  if (active && parkedTabs.has(active.id)) void resumeParked(active);
   updateWindowTitle();
   sidebar.style.display = cfg.showSessions ? "" : "none";
   renderSessions();
@@ -969,6 +1264,8 @@ function renderSessions(): void {
  * the Selenium suite and plain `vite dev` work without the native picker.
  */
 async function pickDirectory(start: string): Promise<string | null> {
+  // A page cannot open a native dialog, so the server lists folders.
+  if (IS_SERVE) return pickDirectoryServe(start);
   if (!IN_TAURI) return null;
   try {
     const { open } = await import("@tauri-apps/plugin-dialog");
@@ -1006,7 +1303,7 @@ sessionDir.autocomplete = "off";
 sessionDir.spellcheck = false;
 const sessionBrowse = el("button", "btn", "Browse…") as HTMLButtonElement;
 sessionBrowse.type = "button";
-if (!IN_TAURI) sessionBrowse.style.display = "none";
+if (!BACKEND) sessionBrowse.style.display = "none";
 const dirWrap = el("span", "dir-pick");
 dirWrap.append(sessionDir, sessionBrowse);
 const sessionQuick = el("div", "quick-picks");
@@ -1057,13 +1354,13 @@ async function renderSessionSubdirs(dir: string): Promise<void> {
     sessionSubs.replaceChildren();
     sessionSubs.style.display = "none";
   };
-  if (!IN_TAURI || !dir) {
+  if (!BACKEND || !dir) {
     clear();
     return;
   }
   let names: string[] = [];
   try {
-    names = await invoke<string[]>("list_subdirs", { path: dir, limit: 10 });
+    names = await shellCall<string[]>("list_subdirs", { path: dir, limit: 10 });
   } catch {
     names = [];
   }
@@ -1303,8 +1600,6 @@ function sessionElement(w: Workspace, selected: boolean, col: string): HTMLEleme
   const empty = w.tabs.length === 0;
   const d = el("div", "session" + (selected ? " active" : "") + (empty ? " empty" : ""));
   d.dataset.i = String(idx);
-  // Finished background tabs in hidden sessions surface as a badge.
-  const doneN = selected ? 0 : w.tabs.filter((t) => isTabDone(t.id)).length;
   const icon = el("div", "s-icon", sessionGlyph(w.name));
   if (empty) {
     icon.style.background = "#2d3237";
@@ -1316,16 +1611,28 @@ function sessionElement(w: Workspace, selected: boolean, col: string): HTMLEleme
     icon.style.border = `1px solid ${col}55`;
   }
   const meta = el("div", "s-meta");
-  meta.append(
-    el("div", "s-name", w.name),
-    el("div", "s-sub", `${w.tabs.length} tab${w.tabs.length === 1 ? "" : "s"} · ${shortPath(w.dir)}`),
-  );
+  const sub = el("div", "s-sub", `${w.tabs.length} tab${w.tabs.length === 1 ? "" : "s"} · ${shortPath(w.dir)}`);
+  // The subtitle truncates; the tooltip carries the full path.
+  sub.title = w.dir;
+  meta.append(el("div", "s-name", w.name), sub);
   d.append(icon, meta);
-  // Only unfinished work the user has not seen gets the count + dot. An
-  // idle session has no indicator so the sidebar stays quiet.
-  if (doneN > 0) {
-    d.append(el("span", "s-badge", String(doneN)));
-    d.append(el("div", "s-dot notify"));
+  // Hidden sessions surface work the user has not dealt with: a fresh alert
+  // pulses with a count, one the user already glanced at (or a dead pty)
+  // only leaves a steady dot.
+  const attention = sidebarAttention(
+    w.tabs.map((t) => tabAttention(t.id)),
+    selected,
+  );
+  // Any blocked agent in the session turns its dot red: that is the session
+  // actually waiting on the user, not just finished work.
+  const blocked = w.tabs.some((t) => agentStates.stateOf(t.id, Date.now()) === "blocked");
+  if (attention.count > 0) {
+    d.append(el("span", "s-badge", String(attention.count)));
+    d.append(el("div", "s-dot notify unseen" + (blocked ? " blocked" : "")));
+  } else if (attention.dot) {
+    d.append(el("div", "s-dot notify" + (blocked ? " blocked" : "")));
+  } else if (blocked) {
+    d.append(el("div", "s-dot notify blocked"));
   }
   d.addEventListener("click", () => {
     store.switch(idx);
@@ -1385,6 +1692,59 @@ function renameTab(ws: Workspace, tab: Tab): void {
   }
 }
 
+/**
+ * New tab on its own branch: `feature/<slug>` at `../.worktrees/<repo>-<slug>`,
+ * the same convention the repository uses by hand. git does the work; the UI
+ * only supplies the tab's cwd and the name.
+ */
+async function newWorktreeTab(): Promise<void> {
+  const ws = store.currentWorkspace();
+  const tab = ws?.tabs[ws.active];
+  if (!ws || !tab) return;
+  const name = window.prompt("Worktree name (becomes feature/<slug>)");
+  if (!name) return;
+  try {
+    const path = await shellCall<string>("worktree_create", { cwd: tab.cwd, name });
+    store.newTab(`Worktree ${ws.tabs.length + 1}`, path);
+    renderAll();
+    focusActiveTerminal();
+  } catch (e) {
+    window.alert(`Cannot create worktree: ${String(e)}`);
+  }
+}
+
+/**
+ * A tab that is already working on something: opencode starts with the task
+ * as its first prompt, and the tab is named from the task.
+ */
+async function newAgentTab(task: string): Promise<string | undefined> {
+  const ws = store.currentWorkspace();
+  if (!ws) return undefined;
+  const id = store.newTab(tabTitleFor(task), newTabCwd(ws));
+  if (!id) return undefined;
+  const tab = ws.tabs.find((t) => t.id === id);
+  if (tab) tab.manual = true;
+  renderAll();
+  // Wait for the shell prompt before typing; the command is quoted so the
+  // task can never become shell syntax.
+  await waitForTabOutput(id, 3000);
+  await client.write(ws.id, id, enc.encode(`${opencodeCommand(task)}\n`)).catch(() => {});
+  return id;
+}
+
+/** Prompt for a #rrggbb accent; empty clears it back to the name hash. */
+function editTabColor(ws: Workspace, tab: Tab): void {
+  const answer = window.prompt("Tab color (#rrggbb, empty clears)", tab.color ?? "");
+  if (answer === null) return;
+  const value = answer.trim();
+  const wsIndex = store.workspaces.indexOf(ws);
+  if (value !== "" && !/^#[0-9a-fA-F]{6}$/.test(value)) {
+    window.alert("Use a #rrggbb color, for example #da4453.");
+    return;
+  }
+  if (store.setTabColor(wsIndex, tab.id, value === "" ? null : value)) renderAll();
+}
+
 function toggleFreezeTitle(ws: Workspace, tab: Tab): void {
   tab.manual = !tab.manual;
   if (!tab.manual) {
@@ -1406,12 +1766,59 @@ function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
   const d = el("div", "tab" + (selected ? " active" : "") + (done ? " done" : ""));
   d.dataset.i = String(ws.tabs.findIndex((t) => t.id === tab.id));
   const label = tabLabel(tab);
-  const tcol = colorFor(label);
+  // A user-chosen accent wins over the name hash, so a pinned review tab can
+  // stay recognisable regardless of what the shell renames it to.
+  const tcol = tab.color ?? colorFor(label);
   const dot = el("span", "t-dot");
   dot.style.background = tcol;
   const title = el("span", "t-name", label);
   d.append(dot, title);
-  if (done) d.append(el("span", "t-done", "✓ done"));
+  if (tab.pinned) {
+    d.classList.add("pinned");
+    d.append(el("span", "t-pin", "📌"));
+  }
+  // A pending completion reads "waiting" — it wants the user. It blinks
+  // until the tab is looked at, then stays lit (green, no animation) until
+  // the agent resumes or the tab closes. Only a dead pty reads "done".
+  //
+  // The agent's own report wins over the completion heuristic: it can say
+  // *why* the tab is waiting (blocked vs finished), which output never can.
+  const agentState = agentStates.stateOf(tab.id, Date.now());
+  const dead = activity.exited.has(tab.id);
+  const parked = parkedTabs.has(tab.id);
+  const attention = tabAttention(tab.id);
+  const chip = parked
+    ? "parked"
+    : dead
+      ? tabAttentionLabel(attention, true)
+      : stateChip(agentState) ?? tabAttentionLabel(attention, false);
+  if (chip) {
+    const cls =
+      "t-state" +
+      (parked
+        ? " parked"
+        : agentState === "blocked"
+          ? " blocked"
+          : attention === "unseen"
+            ? " unseen"
+            : "");
+    d.append(el("span", cls, chip));
+  }
+  const agentText = agentLabel(agentStates.get(tab.id));
+  if (parked) d.title = "parked — click to resume";
+  else if (agentText) {
+    d.title = dead ? `${agentText} — exited` : `${agentText} — ${agentState ?? "unknown"}`;
+  }
+  if (agentState === "blocked") d.classList.add("blocked");
+  // OSC 9;4 progress: a thin bar along the bottom edge. `state 2` is an
+  // error, and a null percentage is indeterminate (no width, pulsing).
+  const progress = tabProgress.get(tab.id);
+  if (progress) {
+    const bar = el("span", "t-progress" + (progress.state === 2 ? " error" : ""));
+    if (progress.percent === null) bar.classList.add("indeterminate");
+    else bar.style.width = `${progress.percent}%`;
+    d.append(bar);
+  }
   const x = el("span", "x", "✕");
   x.addEventListener("click", (e) => {
     e.stopPropagation();
@@ -1427,7 +1834,9 @@ function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
   // button-specific, so this leaves the select handler and the reorder
   // drag (both primary-button) untouched.
   d.addEventListener("auxclick", (e) => {
-    if (e.button !== 1) return;
+    // A pinned tab is protected from the accidental middle-click close; the
+    // ✕ button still works, so nothing is truly unclosable.
+    if (e.button !== 1 || tab.pinned) return;
     e.preventDefault();
     e.stopPropagation();
     closeTab(ws.id, tab.id);
@@ -1473,25 +1882,30 @@ function renderTerms(ws: Workspace | undefined): void {
 
 /* ---------------- statusbar ---------------- */
 
+const stSession = el("span", "pill", "");
 const stCwd = el("span", "", "");
 const stGit = el("span", "pill", "");
+/** Which agent is running in the active tab, from its own reports. */
+const stAgent = el("span", "", "");
 const stClock = el("span", "clock", "");
 // Context on the left, clock on the far right.
-statusbar.append(stCwd, stGit, el("span", ""), stClock);
-(statusbar.children[2] as HTMLElement).style.marginLeft = "auto";
+statusbar.append(stSession, stCwd, stGit, stAgent, el("span", ""), stClock);
+(statusbar.children[4] as HTMLElement).style.marginLeft = "auto";
 
 const gitCache = new Map<string, string>();
 
 function renderStatusbar(): void {
   const ws = store.currentWorkspace();
   const tab = ws?.tabs[ws.active];
+  stSession.textContent = ws ? `● ${ws.name}` : "";
+  stSession.title = ws?.dir ?? "";
   stCwd.textContent = tab ? shortPath(tab.cwd) : "";
   if (tab) {
     const cwd = tab.cwd;
     const cached = gitCache.get(cwd);
     stGit.textContent = cached ?? "⎇ …";
-    if (cached === undefined && IN_TAURI) {
-      void invoke<string>("git_branch", { cwd })
+    if (cached === undefined && BACKEND) {
+      void shellCall<string>("git_branch", { cwd })
         .then((branch) => {
           gitCache.set(cwd, branch ? `⎇ ${branch} ✓` : "⎇ —");
           if (store.currentWorkspace()?.tabs[ws?.active ?? -1]?.cwd === cwd) renderStatusbar();
@@ -1503,14 +1917,24 @@ function renderStatusbar(): void {
   } else {
     stGit.textContent = "";
   }
+  // The active tab's agent: name, model and what it is doing. Empty for a
+  // plain shell tab, so the statusbar does not invent an agent.
+  const report = tab ? agentStates.get(tab.id) : undefined;
+  const label = agentLabel(report);
+  const state = tab ? agentStates.stateOf(tab.id, Date.now()) : null;
+  stAgent.textContent = label
+    ? `${label}${state && state !== "idle" ? ` · ${state}` : ""}`
+    : "";
   applyStatusbarVisibility();
 }
 
 /** Show/hide each statusbar segment per config. */
 function applyStatusbarVisibility(): void {
   const segs: [string, HTMLElement][] = [
+    ["session", stSession],
     ["cwd", stCwd],
     ["git", stGit],
+    ["agent", stAgent],
     ["clock", stClock],
   ];
   for (const [id, node] of segs) {
@@ -1522,9 +1946,19 @@ function tickClock(): void {
   const f = () => {
     const text = clockText(new Date());
     if (stClock.textContent !== text) stClock.textContent = text;
+    // A silent agent must stop looking busy. Only re-render when something
+    // actually expired, so a quiet window stays quiet.
+    if (agentStates.expireWorking(Date.now())) {
+      renderTabs();
+      renderSessions();
+      renderStatusbar();
+      updateWindowTitle();
+    }
   };
   f();
   setInterval(f, 1000);
+  // Parking is a slow policy; a 30s sweep is plenty and costs nothing.
+  setInterval(sweepParked, 30_000);
 }
 
 /* ---------------- side panel slot ---------------- */
@@ -1560,13 +1994,6 @@ function renderPanelSlot(): void {
 }
 
 /** Persist view settings; test mode and browser preview stay in memory. */
-function persistConfig(): Promise<void> {
-  if (!IN_TAURI) return Promise.resolve();
-  return invoke("config_save", { json: JSON.stringify(cfg) })
-    .then(() => undefined)
-    .catch(() => undefined);
-}
-
 function startPanelResize(e: PointerEvent): void {
   e.preventDefault();
   const startX = e.clientX;
@@ -2033,6 +2460,159 @@ if (IN_TAURI) {
   void listen<SnorEngineStatus>("snor-status", (event) => applySnorStatus(event.payload));
 }
 
+/* ---------------- browser pane ---------------- */
+
+let previewOpen = false;
+/** Last page the pane was pointed at; survives closing so it can reopen. */
+let previewUrl = "";
+/** User-chosen pane width in px; 0 means "share of the window". */
+let previewWidth = 0;
+
+function applyPreviewWidth(): void {
+  const width = previewWidth > 0 ? previewWidth : defaultPreviewWidth(window.innerWidth);
+  previewSlot.style.width = `${clampPreviewWidth(width, window.innerWidth)}px`;
+}
+
+/** Terminals are sized from the DOM, so every layout change must refit. */
+function refitActive(): void {
+  const ws = store.currentWorkspace();
+  const active = ws?.tabs[ws.active];
+  const view = active ? views.get(active.id) : undefined;
+  if (!ws || !active || !view) return;
+  fitShown(ws.id, active, view);
+}
+
+/**
+ * Mirror the pane state into the DOM. A hidden or empty pane unloads its
+ * document, so a preview cannot keep playing audio after it is closed.
+ */
+function renderPreview(): void {
+  previewSlot.style.display = previewOpen ? "flex" : "none";
+  paneBtn.classList.toggle("on", previewOpen);
+  const loaded = previewOpen && previewUrl !== "";
+  previewEmpty.style.display = loaded ? "none" : "flex";
+  const want = loaded ? previewUrl : "about:blank";
+  if (previewFrame.getAttribute("src") !== want) previewFrame.src = want;
+}
+
+/** Show `raw` in the pane. Returns false for input that is not http(s). */
+function openPreview(raw: string, focus = false): boolean {
+  const url = normalizeUrl(raw);
+  if (!url) {
+    previewUrlInput.classList.add("bad");
+    return false;
+  }
+  previewUrlInput.classList.remove("bad");
+  previewUrlInput.value = url;
+  previewUrl = url;
+  previewOpen = true;
+  // Remember it for this session so reopening the pane lands where it was.
+  const ws = store.currentWorkspace();
+  if (ws && ws.url !== url) {
+    ws.url = url;
+    scheduleSave();
+  }
+  applyPreviewWidth();
+  renderPreview();
+  refitActive();
+  if (focus) previewUrlInput.focus();
+  return true;
+}
+
+function closePreview(): void {
+  if (!previewOpen) return;
+  previewOpen = false;
+  renderPreview();
+  refitActive();
+}
+
+function focusPreview(): void {
+  if (!previewOpen) {
+    // Reopen on this session's last page instead of an empty pane.
+    const saved = store.currentWorkspace()?.url;
+    if (saved && openPreview(saved, true)) return;
+    previewOpen = true;
+    applyPreviewWidth();
+    renderPreview();
+    refitActive();
+  }
+  previewUrlInput.focus();
+  previewUrlInput.select();
+}
+
+/** Toggle the pane; closing hands the keyboard back to the terminal. */
+function togglePreview(): void {
+  if (previewOpen) {
+    closePreview();
+    focusActiveTerminal();
+  } else {
+    focusPreview();
+  }
+}
+
+/** Open a URL outside muis; the pane keeps working when a site blocks frames. */
+function openExternally(url: string): void {
+  if (!url) return;
+  shellCall("open_url", { url }).catch(() => {
+    window.open(url, "_blank", "noopener");
+  });
+}
+
+/** A `muis-agent open` request forwarded by the shell. */
+function handleOpenUrl(req: CliOpenUrl): void {
+  if (!req?.url) return;
+  if (!openPreview(req.url)) return;
+  // Never take keyboard focus here: the agent is usually mid-turn.
+  reportDebugStage("preview-opened", { url: previewUrl, tab: req.tab_id ?? null });
+}
+
+previewClose.addEventListener("click", () => {
+  closePreview();
+  focusActiveTerminal();
+});
+previewReload.addEventListener("click", () => {
+  if (!previewUrl) return;
+  previewFrame.src = "about:blank";
+  window.setTimeout(() => {
+    if (previewOpen && previewUrl) previewFrame.src = previewUrl;
+  }, 0);
+});
+previewExternal.addEventListener("click", () => openExternally(previewUrl));
+previewUrlInput.addEventListener("keydown", (e) => {
+  e.stopPropagation();
+  if (e.key === "Enter") {
+    e.preventDefault();
+    openPreview(previewUrlInput.value);
+  } else if (e.key === "Escape") {
+    e.preventDefault();
+    previewUrlInput.value = previewUrl;
+    previewUrlInput.classList.remove("bad");
+    focusActiveTerminal();
+  }
+});
+previewUrlInput.addEventListener("input", () => previewUrlInput.classList.remove("bad"));
+previewGrip.addEventListener("dblclick", () => {
+  previewWidth = 0;
+  applyPreviewWidth();
+  refitActive();
+});
+previewGrip.addEventListener("pointerdown", (e) => {
+  e.preventDefault();
+  const startX = e.clientX;
+  const startWidth = previewWidth > 0 ? previewWidth : defaultPreviewWidth(window.innerWidth);
+  const move = (ev: PointerEvent): void => {
+    previewWidth = clampPreviewWidth(startWidth + (startX - ev.clientX), window.innerWidth);
+    applyPreviewWidth();
+  };
+  const up = (): void => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    refitActive();
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+});
+
 /* ---------------- quit guard + shortcuts ---------------- */
 
 if (IN_TAURI) {
@@ -2061,17 +2641,19 @@ if (IN_TAURI) {
     .catch(() => {});
 }
 
+if (IS_SERVE) {
+  // Closing the browser tab closes the "window": flush the layout before the
+  // server tears the ptys down. A page cannot await inside beforeunload, so
+  // this is the same best-effort path the 400 ms debounce uses.
+  window.addEventListener("beforeunload", () => {
+    void saveNow();
+  });
+}
+
 window.addEventListener("resize", () => {
-  const ws = store.currentWorkspace();
-  const active = ws?.tabs[ws.active];
-  const view = active ? views.get(active.id) : undefined;
-  if (!ws || !active || !view) return;
-  try {
-    view.fit.fit();
-  } catch {
-    /* ignore */
-  }
-  if (IN_TAURI) void client.resize(ws.id, active.id, view.term.cols, view.term.rows).catch(() => {});
+  // Keep a drag-resized pane inside the new window width before fitting.
+  if (previewOpen) applyPreviewWidth();
+  refitActive();
 });
 
 const onShortcut = (e: KeyboardEvent): void => {
@@ -2141,8 +2723,46 @@ const onShortcut = (e: KeyboardEvent): void => {
       }
       break;
     }
+    case "toggle-preview":
+      e.preventDefault();
+      togglePreview();
+      break;
+    case "focus-preview":
+      e.preventDefault();
+      focusPreview();
+      break;
+    case "inbox":
+      e.preventDefault();
+      if (inboxOverlay.style.display === "none") openInbox();
+      else closeInbox();
+      break;
+    case "next-waiting":
+      e.preventDefault();
+      jumpToNextWaiting();
+      break;
+    case "zoom-in":
+      e.preventDefault();
+      zoomTerminal(1);
+      break;
+    case "zoom-out":
+      e.preventDefault();
+      zoomTerminal(-1);
+      break;
+    case "zoom-reset":
+      e.preventDefault();
+      resetZoom();
+      break;
+    case "scale-up":
+      e.preventDefault();
+      scaleWindow(0.1);
+      break;
+    case "scale-down":
+      e.preventDefault();
+      scaleWindow(-0.1);
+      break;
     case "close-overlay":
-      if (sessionOverlay.style.display !== "none") closeSessionDialog();
+      if (inboxOverlay.style.display !== "none") closeInbox();
+      else if (sessionOverlay.style.display !== "none") closeSessionDialog();
       else if (settingsOverlay.style.display !== "none") closeSettings();
       break;
   }
@@ -2209,11 +2829,37 @@ optFontSize.max = "32";
 optFontSize.placeholder = "System";
 optFontSize.title = "Empty = default size";
 const optTheme = document.createElement("select");
-for (const name of themeNames()) {
-  const o = document.createElement("option");
-  o.value = name;
-  o.textContent = name;
-  optTheme.append(o);
+/** Rebuilt after theme packs load, keeping the current choice. */
+function populateThemeOptions(): void {
+  const current = optTheme.value;
+  optTheme.innerHTML = "";
+  for (const name of themeNames()) {
+    const o = document.createElement("option");
+    o.value = name;
+    o.textContent = name;
+    optTheme.append(o);
+  }
+  if (current) optTheme.value = current;
+}
+populateThemeOptions();
+
+/**
+ * Load `~/.config/muis/themes/*.json` on every host; the browser hosts read
+ * the same directory through their RPC surface.
+ */
+async function loadThemePacks(): Promise<void> {
+  if (!BACKEND) return;
+  try {
+    const packs = await shellCall<{ name: string; spec: ThemeSpec }[]>("theme_packs");
+    if (!packs.length) return;
+    const map: Record<string, ThemeSpec> = {};
+    for (const pack of packs) map[pack.name] = pack.spec;
+    registerThemePacks(map);
+    populateThemeOptions();
+    reportDebugStage("theme-packs-loaded", packs.map((p) => p.name));
+  } catch {
+    /* packs are optional */
+  }
 }
 const optScrollback = document.createElement("input");
 optScrollback.type = "number";
@@ -2391,8 +3037,10 @@ if (IN_TAURI) {
   });
 }
 const SEGMENTS: [string, string][] = [
+  ["session", "session"],
   ["cwd", "cwd"],
   ["git", "git"],
+  ["agent", "agent"],
   ["clock", "clock"],
 ];
 const segBox = document.createElement("div");
@@ -2490,6 +3138,7 @@ async function applySettings(): Promise<void> {
       Object.entries(segOpts).map(([id, cb]) => [id, cb.checked]),
     ),
     workspaceThemes: cfg.workspaceThemes,
+    parkAfterMinutes: cfg.parkAfterMinutes,
     snor: {
       ...cfg.snor,
       modelPath: optSnorModel.value.trim() || null,
@@ -2501,7 +3150,7 @@ async function applySettings(): Promise<void> {
       panelWidth: clampSnorPanelWidth(cfg.snor.panelWidth),
     },
   };
-  if (IN_TAURI) void invoke("config_save", { json: JSON.stringify(cfg) }).catch(() => {});
+  if (BACKEND) void shellCall("config_save", { json: JSON.stringify(cfg) }).catch(() => {});
   applyTheme(cfg.theme);
   const nextTheme = xtermTheme(cfg.theme);
   const px = effectiveFontSize(cfg);
@@ -2613,10 +3262,32 @@ function openPalette(): void {
     if (active) {
       add("clear-scrollback", "Clear scrollback", () => clearScrollback(active.id));
       add("focus-terminal", "Focus terminal", () => views.get(active.id)?.term.focus());
+      add(active.pinned ? "unpin-tab" : "pin-tab", active.pinned ? "Unpin tab" : "Pin tab", () => {
+        const wsIndex = store.workspaces.indexOf(ws);
+        if (store.setPinned(wsIndex, active.id, !active.pinned)) renderAll();
+      });
+      add("tab-color", "Tab color…", () => editTabColor(ws, active));
+      if (active.color) {
+        add("tab-color-clear", "Clear tab color", () => {
+          const wsIndex = store.workspaces.indexOf(ws);
+          if (store.setTabColor(wsIndex, active.id, null)) renderAll();
+        });
+      }
     }
     add("close-session", "Close session", () => closeSession(ws));
   }
   add("settings", "Open settings", () => openSettings());
+  add("inbox", "Needs you…", () => openInbox());
+  if (BACKEND) add("view-file", "View file…", () => promptViewFile());
+  add("zoom-in", "Zoom in", () => zoomTerminal(1));
+  add("zoom-out", "Zoom out", () => zoomTerminal(-1));
+  add("zoom-reset", "Reset zoom", () => resetZoom());
+  add("toggle-preview", previewOpen ? "Hide browser pane" : "Show browser pane", () =>
+    togglePreview(),
+  );
+  if (previewOpen) {
+    add("focus-preview", "Focus browser address bar", () => focusPreview());
+  }
   add("search", "Search", () => {
     titleSearch.focus();
     titleSearch.select();
@@ -2693,11 +3364,11 @@ function installDebugHook(): void {
     };
   };
   // In the Tauri window there are no devtools: phone the snapshot home.
-  if (IN_TAURI) {
+  if (BACKEND) {
     setTimeout(() => {
       try {
         const snap = JSON.stringify((w.__muisDebug as () => unknown)());
-        void invoke("debug_report", { json: snap }).catch(() => {});
+        void shellCall("debug_report", { json: snap }).catch(() => {});
       } catch {
         /* ignore */
       }
@@ -2705,16 +3376,420 @@ function installDebugHook(): void {
   }
 }
 
+/* ---------------- needs-you inbox ---------------- */
+
+const inboxOverlay = document.createElement("div");
+inboxOverlay.className = "palette-overlay";
+inboxOverlay.style.display = "none";
+const inboxBox = document.createElement("div");
+inboxBox.className = "palette-box inbox-box";
+inboxBox.tabIndex = -1;
+const inboxHead = el("div", "inbox-head", "Needs you");
+const inboxList = document.createElement("div");
+inboxList.className = "palette-list";
+inboxBox.append(inboxHead, inboxList);
+inboxOverlay.append(inboxBox);
+document.body.append(inboxOverlay);
+
+interface WaitingEntry {
+  wsIndex: number;
+  tabIndex: number;
+  tab: Tab;
+  state: "blocked" | "done";
+  at: number;
+}
+
+/** Every tab the agents say needs the user, blocked first then oldest. */
+function waitingEntries(): WaitingEntry[] {
+  const out: WaitingEntry[] = [];
+  for (const w of agentStates.waiting(Date.now())) {
+    store.workspaces.forEach((ws, wsIndex) => {
+      const tabIndex = ws.tabs.findIndex((t) => t.id === w.tabId);
+      if (tabIndex >= 0) {
+        out.push({ wsIndex, tabIndex, tab: ws.tabs[tabIndex], state: w.state, at: w.at });
+      }
+    });
+  }
+  return out;
+}
+
+/** Coarse age for the queue: 12s, 4m, 2h. */
+function ageText(at: number): string {
+  const seconds = Math.max(0, Math.round((Date.now() - at) / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.round(seconds / 60);
+  if (minutes < 60) return `${minutes}m`;
+  return `${Math.round(minutes / 60)}h`;
+}
+
+let inboxIndex = 0;
+
+function renderInbox(): void {
+  const entries = waitingEntries();
+  inboxIndex = clampIndex(inboxIndex, entries.length);
+  inboxList.innerHTML = "";
+  if (entries.length === 0) {
+    inboxList.append(el("div", "palette-item dim", "Nothing waiting on you"));
+    return;
+  }
+  entries.forEach((entry, i) => {
+    const row = el("div", "palette-item inbox-item" + (i === inboxIndex ? " on" : ""));
+    const agent = agentLabel(agentStates.get(entry.tab.id)) ?? "agent";
+    const where = store.workspaces[entry.wsIndex]?.name ?? "";
+    row.append(
+      el("span", `inbox-dot ${entry.state}`),
+      el("span", "inbox-name", tabLabel(entry.tab)),
+      el("span", "inbox-where", `${where} · ${agent}`),
+      el("span", "inbox-age", ageText(entry.at)),
+    );
+    row.addEventListener("mousedown", (e) => {
+      e.preventDefault();
+      jumpToWaiting(i);
+    });
+    inboxList.append(row);
+  });
+}
+
+function openInbox(): void {
+  inboxIndex = 0;
+  inboxOverlay.style.display = "flex";
+  renderInbox();
+  inboxBox.focus();
+}
+
+function closeInbox(): void {
+  inboxOverlay.style.display = "none";
+}
+
+/**
+ * Go to one waiting tab. Looking at it demotes a fresh alert to `seen`, so
+ * the count stops pulsing but the tab keeps its mark until the agent resumes.
+ */
+function jumpToWaiting(index: number): void {
+  const entry = waitingEntries()[index];
+  closeInbox();
+  if (!entry) return;
+  store.current = entry.wsIndex;
+  const ws = store.workspaces[entry.wsIndex];
+  ws.active = entry.tabIndex;
+  doneTabs.see(entry.tab.id);
+  renderAll();
+  focusActiveTerminalOnSelect();
+}
+
+/** Cycle to the next waiting tab without opening the queue. */
+function jumpToNextWaiting(): void {
+  const entries = waitingEntries();
+  if (entries.length === 0) return;
+  const ws = store.currentWorkspace();
+  const currentId = ws?.tabs[ws.active]?.id;
+  const at = entries.findIndex((e) => e.tab.id === currentId);
+  jumpToWaiting((at + 1) % entries.length);
+}
+
+inboxBox.addEventListener("keydown", (e) => {
+  const count = waitingEntries().length;
+  if (e.key === "Escape") {
+    e.preventDefault();
+    closeInbox();
+  } else if (e.key === "ArrowDown" && count > 0) {
+    e.preventDefault();
+    inboxIndex = (inboxIndex + 1) % count;
+    renderInbox();
+  } else if (e.key === "ArrowUp" && count > 0) {
+    e.preventDefault();
+    inboxIndex = (inboxIndex - 1 + count) % count;
+    renderInbox();
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    jumpToWaiting(inboxIndex);
+  }
+});
+
+/* ---------------- zoom ---------------- */
+
+/** Whole-window scale; 1 is 100%. Terminal font zoom lives in AppConfig. */
+let uiScale = 1;
+
+function persistConfig(): void {
+  if (!BACKEND || testModeActive) return;
+  void shellCall("config_save", { json: JSON.stringify(cfg) }).catch(() => {});
+}
+
+/** Re-apply the terminal font size to every live surface and re-fit. */
+function applyFontZoom(): void {
+  const px = effectiveFontSize(cfg);
+  for (const [, view] of views) {
+    view.term.options.fontSize = px;
+    view.fit.fit();
+  }
+  renderStatusbar();
+}
+
+function zoomTerminal(delta: number): void {
+  const current = effectiveFontSize(cfg);
+  const next = Math.max(6, Math.min(32, Math.round(current + delta)));
+  cfg = { ...cfg, fontSize: next };
+  applyFontZoom();
+  persistConfig();
+}
+
+/** Ctrl+0 returns to the system default size, not to some remembered one. */
+function resetZoom(): void {
+  cfg = { ...cfg, fontSize: null };
+  applyFontZoom();
+  persistConfig();
+}
+
+/**
+ * Scale the whole window (chrome included) for reading from a distance.
+ * CSS zoom keeps the layout honest; the fit addon re-measures the terminal.
+ */
+function scaleWindow(delta: number): void {
+  const next = Math.max(0.75, Math.min(2, Math.round((uiScale + delta) * 10) / 10));
+  if (next === uiScale) return;
+  uiScale = next;
+  document.documentElement.style.setProperty("zoom", String(uiScale));
+  for (const [, view] of views) view.fit.fit();
+}
+
+/**
+ * Render a local file in the docked pane. The path is resolved against the
+ * active tab's cwd, so `README.md` means what it means in that shell.
+ */
+async function promptViewFile(): Promise<void> {
+  const answer = window.prompt("File to view (path, or ~/...)");
+  if (!answer) return;
+  const tab = store.currentWorkspace()?.tabs[store.currentWorkspace()?.active ?? 0];
+  let path = expandHome(answer.trim(), homeDir);
+  if (!path.startsWith("/") && tab?.cwd) path = `${tab.cwd.replace(/\/+$/, "")}/${path}`;
+  try {
+    const url = await shellCall<string>("view_file", { path });
+    openPreview(url);
+  } catch (e) {
+    window.alert(`Cannot view ${path}: ${String(e)}`);
+  }
+}
+
+
+/* ---------------- control surface ---------------- */
+
+/** Cap on `capture`, so a control call cannot dump a whole buffer. */
+const MAX_CAPTURE_LINES = 2000;
+
+function tabByIdOrActive(id: unknown): Tab | undefined {
+  if (typeof id === "string") {
+    for (const ws of store.workspaces) {
+      const tab = ws.tabs.find((t) => t.id === id);
+      if (tab) return tab;
+    }
+  }
+  const ws = store.currentWorkspace();
+  return ws?.tabs[ws.active];
+}
+
+/** Every buffer row, blanks included; the caller trims. */
+function bufferLines(tabId: string): string[] {
+  const view = views.get(tabId);
+  if (!view) return [];
+  const buf = view.term.buffer.active;
+  const out: string[] = [];
+  for (let i = 0; i < buf.length; i++) {
+    out.push(buf.getLine(i)?.translateToString(true) ?? "");
+  }
+  return out;
+}
+
+/**
+ * One request forwarded by the daemon on behalf of `muis-ctl` or an agent.
+ * The answer always goes back, including on failure, so a caller never hangs.
+ */
+async function handleUiRequest(req: {
+  id: number;
+  op: string;
+  args?: Record<string, unknown>;
+}): Promise<void> {
+  let ok = true;
+  let result: unknown;
+  try {
+    switch (req.op) {
+      case "ls":
+        result = {
+          sessions: sessionPayload(store.workspaces, store.current, (tabId) => {
+            const report = agentStates.get(tabId);
+            if (!report) return null;
+            return {
+              state: agentStates.stateOf(tabId, Date.now()),
+              agent: report.agent,
+              model: report.model,
+            };
+          }),
+        };
+        break;
+      case "capture": {
+        const tab = tabByIdOrActive(req.args?.tab);
+        if (!tab) throw new Error("no such tab");
+        const wanted = Number(req.args?.lines) || 200;
+        const lines = Math.max(1, Math.min(MAX_CAPTURE_LINES, Math.floor(wanted)));
+        result = {
+          tab: tab.id,
+          lines: tailLines(trimTrailingBlank(bufferLines(tab.id)), lines),
+        };
+        break;
+      }
+      case "focus": {
+        const tab = tabByIdOrActive(req.args?.tab);
+        if (!tab) throw new Error("no such tab");
+        const wi = store.workspaces.findIndex((w) => w.tabs.some((t) => t.id === tab.id));
+        const ws = store.workspaces[wi];
+        ws.active = ws.tabs.findIndex((t) => t.id === tab.id);
+        store.current = wi;
+        renderAll();
+        focusActiveTerminalOnSelect();
+        result = { tab: tab.id };
+        break;
+      }
+      case "new-tab": {
+        const ws = store.currentWorkspace();
+        if (!ws) throw new Error("no session");
+        const cwd =
+          typeof req.args?.cwd === "string" ? (req.args.cwd as string) : newTabCwd(ws);
+        const id = store.newTab(`Terminal ${ws.tabs.length + 1}`, cwd);
+        renderAll();
+        focusActiveTerminal();
+        result = { tab: id };
+        break;
+      }
+      case "view": {
+        // Local file -> the loopback viewer -> the pane.
+        const path = String(req.args?.path ?? "").trim();
+        if (!path) throw new Error("view needs a path");
+        const url = await shellCall<string>("view_file", { path });
+        if (!openPreview(url)) throw new Error("the pane refused the viewer URL");
+        result = { url };
+        break;
+      }
+      case "new-agent-tab": {
+        const task = String(req.args?.task ?? "").trim();
+        if (!task) throw new Error("new-agent-tab needs a task");
+        const id = await newAgentTab(task);
+        if (!id) throw new Error("no session to open the tab in");
+        result = { tab: id };
+        break;
+      }
+      case "ports": {
+        const tab = tabByIdOrActive(req.args?.tab);
+        if (!tab) throw new Error("no such tab");
+        const ports = await shellCall<number[]>("list_ports", { cwd: tab.cwd });
+        result = { tab: tab.id, cwd: tab.cwd, ports };
+        break;
+      }
+      case "open-url": {
+        const raw = String(req.args?.url ?? "");
+        if (!openPreview(raw)) throw new Error(`not an http(s) URL: ${raw}`);
+        result = { url: raw };
+        break;
+      }
+      default:
+        throw new Error(`unknown op: ${req.op}`);
+    }
+  } catch (e) {
+    ok = false;
+    result = e instanceof Error ? e.message : String(e);
+  }
+  void shellCall("ui_reply", { id: req.id, ok, result }).catch(() => {});
+}
+
+subscribe<{ id: number; op: string; args?: Record<string, unknown> }>(
+  "muis-ui-request",
+  (req) => void handleUiRequest(req),
+);
+
+/* ---------------- links ---------------- */
+
+/** Conservative: a greedy matcher that lights up half the screen is worse
+ * than none. URLs, plus paths that look like source files with line refs. */
+const TEXT_LINK_RE =
+  /\bhttps?:\/\/[^\s"'<>()\]]+|\b[\w@./-]+\.(?:ts|tsx|js|jsx|json|md|rs|toml|css|html|sh|py|go|ya?ml)(?::\d+){0,2}\b/g;
+
+/** Copy through the async API, falling back to a hidden textarea. */
+async function copyText(text: string): Promise<void> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return;
+  } catch {
+    /* fall through: WebKit may deny the async clipboard */
+  }
+  const holder = document.createElement("textarea");
+  holder.value = text;
+  holder.style.position = "fixed";
+  holder.style.opacity = "0";
+  document.body.append(holder);
+  holder.select();
+  try {
+    document.execCommand("copy");
+  } catch {
+    /* nothing else to try */
+  }
+  holder.remove();
+}
+
+/**
+ * Ctrl+click a detected link: URLs go to the preview pane (or the system
+ * browser), paths are copied with their line reference. Shift+ctrl-click
+ * always copies. Nothing is ever executed.
+ */
+function openTextLink(tabId: string, text: string): void {
+  if (/^https?:\/\//.test(text)) {
+    if (BACKEND) void shellCall("open_url", { url: text }).catch(() => {});
+    else window.open(text, "_blank", "noopener");
+    return;
+  }
+  void copyText(pathWithCwd(tabId, text));
+}
+
+/** Resolve a bare `src/foo.ts:12` against the tab's cwd for the clipboard. */
+function pathWithCwd(tabId: string, text: string): string {
+  const tab = store.workspaces.flatMap((w) => w.tabs).find((t) => t.id === tabId);
+  if (!tab || text.startsWith("/") || text.startsWith("~")) return text;
+  const base = tab.cwd.replace(/\/+$/, "");
+  return base ? `${base}/${text}` : text;
+}
+
 /* ---------------- last-command bar ---------------- */
 
 const commandTracker = new CommandTracker();
 const doneTabs = new DoneTracker();
+/** What each agent says it is doing (D04); the chrome reads this first. */
+const agentStates = new AgentStateTracker();
+/** OSC 9;4 progress per tab, in percent (null = indeterminate). */
+const tabProgress = new Map<string, { state: number; percent: number | null }>();
+/** Throttled mirror of the visible progress on the desktop taskbar. */
+let taskbarTimer: number | undefined;
+let taskbarFraction: number | null = null;
+
+function pushTaskbarProgress(fraction: number | null): void {
+  taskbarFraction = fraction;
+  if (taskbarTimer !== undefined) return;
+  taskbarTimer = window.setTimeout(() => {
+    taskbarTimer = undefined;
+    if (!IN_TAURI) return;
+    void shellCall("set_taskbar_progress", { percent: taskbarFraction }).catch(() => {});
+  }, 200);
+}
 const notifyRouter = new NotifyRouter();
 const idleFallback = new Map<string, number>();
 
 /** A tab is "done" when a finished command or pty exit needs attention. */
 function isTabDone(tabId: string): boolean {
   return doneTabs.has(tabId) || activity.exited.has(tabId);
+}
+
+/** One tab's alert state, collapsed for the chrome. */
+function tabAttention(tabId: string): Attention {
+  if (doneTabs.isUnseen(tabId)) return "unseen";
+  if (doneTabs.has(tabId) || activity.exited.has(tabId)) return "seen";
+  return null;
 }
 
 function isTabVisible(tabId: string): boolean {
@@ -2771,11 +3846,26 @@ function armIdleFallback(tabId: string): void {
   );
 }
 
-function trackInput(tabId: string, data: string): void {
-  if (commandTracker.onInput(tabId, data)) {
-    renderCommandHead(tabId);
-    armIdleFallback(tabId);
+/**
+ * Record keystrokes for the command bar. `fromUser` is false for lines muis
+ * types itself (the debug hook), which must not count as the user resuming
+ * work: the restore path relies on that rule.
+ */
+function trackInput(tabId: string, data: string, fromUser = true): void {
+  if (fromUser) lastInputAt.set(tabId, Date.now());
+  if (!commandTracker.onInput(tabId, data)) return;
+  renderCommandHead(tabId);
+  armIdleFallback(tabId);
+  // Submitting a line is the user picking the work back up. Shells without
+  // OSC 133 markers (cmd and PowerShell — every Windows default) never report
+  // a command start, so without this a waiting mark would stay lit until the
+  // tab was closed. It also refreshes the tab label on submit rather than only
+  // once the command ends.
+  if (fromUser && doneTabs.has(tabId)) {
+    doneTabs.clear(tabId);
+    reportDebugStage("attention-cleared", { tab: tabId, reason: "input" });
   }
+  renderTabs();
 }
 
 function finishCommand(tabId: string, exit: number | null): void {
@@ -2829,9 +3919,82 @@ function maybeNotifyFinished(tabId: string): void {
   );
 }
 
+/* ---------------- parking ---------------- */
+
+/**
+ * Close the pty of a finished, invisible, long-idle agent tab. The tab and
+ * its scrollback stay; the saved session id makes it resumable on click.
+ */
+async function parkTab(ws: Workspace, tab: Tab): Promise<void> {
+  if (parkedTabs.has(tab.id) || !tab.agentSession) return;
+  parkedTabs.add(tab.id);
+  agentStates.clear(tab.id);
+  doneTabs.clear(tab.id);
+  reportDebugStage("tab-parked", { tab: tab.id });
+  views.get(tab.id)?.term.writeln("\r\n[parked — click the tab to resume]");
+  await client.kill(ws.id, tab.id).catch(() => {});
+  renderTabs();
+  renderSessions();
+  updateWindowTitle();
+}
+
+/** Bring a parked tab back: fresh pty, then the saved agent session. */
+async function resumeParked(tab: Tab): Promise<void> {
+  if (!parkedTabs.has(tab.id)) return;
+  const wsIndex = store.workspaces.findIndex((w) => w.tabs.some((t) => t.id === tab.id));
+  const ws = store.workspaces[wsIndex];
+  if (!ws) return;
+  parkedTabs.delete(tab.id);
+  // The restore path de-dupes launches per tab; resuming is a new launch.
+  agentLaunched.delete(tab.id);
+  lastInputAt.set(tab.id, Date.now());
+  reportDebugStage("tab-resumed", { tab: tab.id });
+  const view = views.get(tab.id);
+  if (view) spawnTabPty(ws.id, tab, view.term);
+  renderTabs();
+  renderSessions();
+  // The pump waits for the fresh prompt before typing the resume command.
+  restorePump.push([
+    { wsIndex, tabIndex: ws.tabs.findIndex((t) => t.id === tab.id), tabId: tab.id },
+  ]);
+}
+
+/** One pass of the parking policy; cheap enough to run on a timer. */
+function sweepParked(): void {
+  if (!BACKEND || testModeActive) return;
+  const minutes = cfg.parkAfterMinutes;
+  if (!minutes || minutes <= 0) return;
+  const limit = minutes * 60_000;
+  const now = Date.now();
+  for (const ws of store.workspaces) {
+    for (const tab of ws.tabs) {
+      if (parkedTabs.has(tab.id)) continue;
+      const report = agentStates.get(tab.id);
+      const since = lastInputAt.get(tab.id) ?? activity.spawnedAt.get(tab.id) ?? now;
+      const visible = store.currentWorkspace() === ws && ws.tabs[ws.active]?.id === tab.id;
+      if (
+        shouldPark({
+          state: agentStates.stateOf(tab.id, now),
+          visible,
+          exited: activity.exited.has(tab.id),
+          hasAgentSession: Boolean(tab.agentSession),
+          idleMs: now - since,
+          idleLimitMs: limit,
+          sinceReportMs: report ? now - report.at : null,
+        })
+      ) {
+        void parkTab(ws, tab);
+      }
+    }
+  }
+}
+
 function forgetTabState(tabId: string): void {
   commandTracker.forget(tabId);
   doneTabs.forget(tabId);
+  agentStates.forget(tabId);
+  tabProgress.delete(tabId);
+  restoreCommands.delete(tabId);
   notifyRouter.forget(tabId);
   window.clearTimeout(idleFallback.get(tabId));
   idleFallback.delete(tabId);
@@ -2839,7 +4002,7 @@ function forgetTabState(tabId: string): void {
 
 /**
  * Surface one notification from a tab. Returns true when the chrome
- * changed (tab badged done) so callers can re-render.
+ * changed (the tab got a waiting mark) so callers can re-render.
  */
 function applyNotification(tab: Tab, ev: NotifyEvent): boolean {
   reportDebugStage("notify-received", { source: ev.source });
@@ -2852,14 +4015,19 @@ function applyNotification(tab: Tab, ev: NotifyEvent): boolean {
   if (!decision) return false;
   reportDebugStage("notify-routed", {
     source: ev.source,
-    markDone: decision.markDone,
+    attention: decision.attention,
     toast: decision.toast,
   });
   if (decision.toast) {
-    void sendDesktopNotification(ev.title ?? tab.title ?? "muis", ev.body);
+    void sendDesktopNotification(ev.title ?? tab.title ?? "muis", ev.body, tab.id);
   }
-  if (!decision.markDone) return false;
-  doneTabs.mark(tab.id);
+  if (!decision.attention) return false;
+  doneTabs.mark(tab.id, decision.attention);
+  reportDebugStage("attention-marked", {
+    tab: tab.id,
+    state: decision.attention,
+    reason: "notification",
+  });
   return true;
 }
 
@@ -2883,6 +4051,23 @@ function handleAgentSession(req: CliAgentSession): void {
   }
 }
 
+/**
+ * The agent in a tab picked the work back up (opencode started a turn or the
+ * user's prompt was admitted), so the tab is no longer waiting. Looking at a
+ * tab does not clear the mark; replying does.
+ */
+function handleAgentActivity(req: CliAgentActivity): void {
+  if (req.state !== "running") return;
+  if (!req.tab_id && !req.session) return;
+  const tab = tabForReport(store.workspaces, req.tab_id, req.session);
+  if (!tab || !doneTabs.has(tab.id)) return;
+  doneTabs.clear(tab.id);
+  reportDebugStage("attention-cleared", { tab: tab.id, reason: "resumed" });
+  renderTabs();
+  renderSessions();
+  updateWindowTitle();
+}
+
 /** Forget a tab's agent session (opencode left the session or exited). */
 function clearAgentSession(tabId: string): void {
   if (applyAgentReport(store.workspaces, tabId, null, null) !== "ignored") {
@@ -2890,11 +4075,55 @@ function clearAgentSession(tabId: string): void {
   }
 }
 
+/**
+ * A `muis-agent report`: the agent says what it is doing. This is the only
+ * source of `blocked` — a state no amount of output inspection can infer —
+ * and `working` clears a waiting mark, because the agent picked the work
+ * back up without the user typing.
+ */
+function handleAgentState(report: CliAgentState): void {
+  if (!isAgentState(report.state)) return;
+  const tab = tabForReport(store.workspaces, report.tab_id, report.session);
+  if (!tab) return;
+  applyAgentState(tab, report.state, report.agent ?? null, report.model ?? null, report.session ?? null);
+  reportDebugStage("agent-state", { tab: tab.id, state: report.state });
+  renderTabs();
+  renderSessions();
+  renderStatusbar();
+  updateWindowTitle();
+}
+
+/**
+ * Record one report against a tab. Returns true when the chrome changed.
+ * Split out from the event handler so the OSC 777 fallback takes the same
+ * path as the CLI hook.
+ */
+function applyAgentState(
+  tab: Tab,
+  state: AgentState,
+  agent: string | null,
+  model: string | null,
+  session: string | null,
+): boolean {
+  agentStates.report(tab.id, { state, agent, model, session, at: Date.now() });
+  if (state === "working") {
+    if (!doneTabs.has(tab.id)) return false;
+    doneTabs.clear(tab.id);
+    reportDebugStage("attention-cleared", { tab: tab.id, reason: "agent-working" });
+    return true;
+  }
+  if (state === "blocked" || state === "done") {
+    // Looking at the tab is not answering it, so a visible tab gets a steady
+    // mark and a hidden one pulses, exactly like a finished command.
+    doneTabs.mark(tab.id, isTabVisible(tab.id) ? "seen" : "unseen");
+  }
+  return true;
+}
+
 /** A `muis-notify` request forwarded by the shell, routed to its tab. */
 function handleNotifyRequest(req: CliNotify): void {
-  if (!req?.tab_id) return;
-  const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === req.tab_id));
-  const tab = ws?.tabs.find((t) => t.id === req.tab_id);
+  if (!req?.tab_id && !req?.session) return;
+  const tab = tabForReport(store.workspaces, req.tab_id, req.session);
   if (!tab) return;
   if (applyNotification(tab, notifyEventFromCli(req))) {
     renderTabs();
@@ -2981,6 +4210,52 @@ function renderSearchResults(): void {
     }
   }
   searchResults.style.display = "block";
+  // Closed sessions live on disk; every host can read them.
+  if (BACKEND) void appendHistoryResults(q);
+}
+
+/* ---------------- history results ---------------- */
+
+interface HistoryHit {
+  session: string;
+  line: number;
+  text: string;
+}
+
+let historyTimer: number | undefined;
+let historySeq = 0;
+
+/**
+ * Append matches from saved scrollback, debounced and sequenced so a slow
+ * read cannot overwrite results for a newer query. Clicking copies the line:
+ * the session may not be open, and a silent jump would be worse than a copy.
+ */
+async function appendHistoryResults(query: string): Promise<void> {
+  window.clearTimeout(historyTimer);
+  const seq = ++historySeq;
+  historyTimer = window.setTimeout(async () => {
+    let hits: HistoryHit[] = [];
+    try {
+      hits = await shellCall<HistoryHit[]>("search_history", { query, limit: 20 });
+    } catch {
+      return;
+    }
+    if (seq !== historySeq || titleSearch.value.trim() !== query || !hits.length) return;
+    searchResults.append(el("div", "r-head", `History · ${hits.length}`));
+    for (const hit of hits) {
+      const item = el("div", "r-item history");
+      item.append(
+        el("div", "r-crumb", `${hit.session}:${hit.line}`),
+        el("div", "r-line", hit.text),
+      );
+      item.addEventListener("click", () => {
+        void copyText(hit.text);
+        hideSearchResults();
+      });
+      searchResults.append(item);
+    }
+    searchResults.style.display = "block";
+  }, 250);
 }
 
 function jumpToResult(hit: SearchHit, q: string): void {
@@ -3086,7 +4361,7 @@ document.addEventListener("click", (e) => {
 
 function updateWindowTitle(): void {
   const n = doneTabs.count();
-  const base = n > 0 ? `● (${n}) done — muis` : `muis — ${store.currentWorkspace()?.name ?? ""}`;
+  const base = n > 0 ? `● (${n}) waiting — muis` : `muis — ${store.currentWorkspace()?.name ?? ""}`;
   document.title = testModeActive ? `[test] ${base}` : base;
 }
 
@@ -3117,10 +4392,10 @@ function waitForTabOutput(tabId: string, timeoutMs: number): Promise<void> {
 
 /** opencode's session list for a directory, fetched at most once a launch. */
 function opencodeSessions(cwd: string): Promise<AgentSessionInfo[]> {
-  if (!IN_TAURI) return Promise.resolve([]);
+  if (!BACKEND) return Promise.resolve([]);
   let pending = opencodeSessionsCache.get(cwd);
   if (!pending) {
-    pending = invoke<AgentSessionInfo[]>("opencode_sessions", { cwd }).catch(() => []);
+    pending = shellCall<AgentSessionInfo[]>("opencode_sessions", { cwd }).catch(() => []);
     opencodeSessionsCache.set(cwd, pending);
   }
   return pending;
@@ -3128,7 +4403,7 @@ function opencodeSessions(cwd: string): Promise<AgentSessionInfo[]> {
 
 /** Relaunch opencode in one restored tab, exactly once. */
 async function restoreAgentTab(entry: RestoreEntry): Promise<void> {
-  if (!IN_TAURI || testModeActive || agentLaunched.has(entry.tabId)) return;
+  if (!BACKEND || testModeActive || agentLaunched.has(entry.tabId)) return;
   agentLaunched.add(entry.tabId);
   const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === entry.tabId));
   const tab = ws?.tabs.find((t) => t.id === entry.tabId);
@@ -3148,7 +4423,17 @@ async function restoreAgentTab(entry: RestoreEntry): Promise<void> {
   await waitForTabOutput(tab.id, 1500);
   await delay(150);
   if (!views.has(tab.id)) return;
-  await client.write(ws.id, tab.id, enc.encode(`${opencodeResume(id)}\n`)).catch(() => {});
+  const resume = opencodeResume(id);
+  restoreCommands.set(tab.id, resume);
+  await client.write(ws.id, tab.id, enc.encode(`${resume}\n`)).catch(() => {});
+  // A resumed session is sitting at its prompt waiting for the user, exactly
+  // like a tab that just finished a turn: mark it as seen so the restored
+  // window still says where the work was left off.
+  doneTabs.mark(tab.id, "seen");
+  reportDebugStage("attention-marked", { tab: tab.id, state: "seen", reason: "restore" });
+  renderTabs();
+  renderSessions();
+  updateWindowTitle();
 }
 
 const restorePump = new RestorePump({
@@ -3166,16 +4451,16 @@ async function init(): Promise<void> {
   reportDebugStage("init-start");
   let home = "~";
   let resumed = false;
-  if (IN_TAURI) {
+  if (BACKEND) {
     try {
-      testModeActive = await invoke<boolean>("is_test_mode");
+      testModeActive = await shellCall<boolean>("is_test_mode");
       if (testModeActive) testBadge.style.display = "";
       reportDebugStage("test-mode", testModeActive);
     } catch {
       /* the test-mode marker is best-effort */
     }
     try {
-      home = await invoke<string>("default_cwd");
+      home = await shellCall<string>("default_cwd");
       reportDebugStage("default-cwd-loaded");
     } catch {
       reportDebugStage("default-cwd-failed");
@@ -3183,12 +4468,12 @@ async function init(): Promise<void> {
     // Install the opencode notification plugin (idempotent; only written
     // when missing or still ours).
     try {
-      await invoke("install_opencode_plugin");
+      await shellCall("install_opencode_plugin");
     } catch {
       /* plugin install is best-effort */
     }
     try {
-      const raw = await invoke<string>("config_load");
+      const raw = await shellCall<string>("config_load");
       if (raw) cfg = configFromJSON(raw);
       reportDebugStage("config-loaded", Boolean(raw));
     } catch {
@@ -3198,7 +4483,7 @@ async function init(): Promise<void> {
     await loadSnorHistory();
     // Restore where we left off. A corrupt file starts fresh, never broken.
     try {
-      const saved = await invoke<string>("sessions_load");
+      const saved = await shellCall<string>("sessions_load");
       if (saved) {
         store = SessionStore.fromJSON(saved);
         resumed = true;
@@ -3208,10 +4493,13 @@ async function init(): Promise<void> {
       reportDebugStage("sessions-load-failed");
     }
   }
-  homeDir = home.startsWith("/") ? home : "";
+  homeDir = /^([/\\]|[A-Za-z]:)/.test(home) ? home : "";
   // Only mint a default session on a fresh start. An empty resumed store
   // means the user closed every session and quit that way on purpose.
   if (store.workspaces.length === 0 && !resumed) store.ensureDefault("home", home);
+  // Packs must land before the configured theme is applied, or a pack name
+  // would silently fall back to the default accent.
+  await loadThemePacks();
   applyTheme(cfg.theme);
   renderAll();
   startRestoredAgents();

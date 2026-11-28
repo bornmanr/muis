@@ -61,6 +61,22 @@ describe("resolveShortcut", () => {
     });
   });
 
+  it("toggles the browser pane with ctrl+shift+b", () => {
+    expect(resolveShortcut(key({ key: "b", ctrlKey: true, shiftKey: true }))).toEqual({
+      type: "toggle-preview",
+    });
+    expect(resolveShortcut(key({ key: "u", ctrlKey: true, shiftKey: true }))).toEqual({
+      type: "focus-preview",
+    });
+    expect(resolveShortcut(key({ key: "b", ctrlKey: true }))).toBeNull();
+    // Both chords are overridable like any other chrome action.
+    expect(
+      resolveShortcut(key({ key: "o", ctrlKey: true, shiftKey: true }), {
+        "toggle-preview": "ctrl+shift+o",
+      }),
+    ).toEqual({ type: "toggle-preview" });
+  });
+
   it("cycles tabs with ctrl+tab and ctrl+shift+tab", () => {
     // Real events carry key "Tab"; accept code "Tab" too.
     expect(resolveShortcut(key({ key: "Tab", ctrlKey: true }))).toEqual({ type: "cycle-tab", delta: 1 });
@@ -84,5 +100,32 @@ describe("resolveShortcut", () => {
   it("reports escape and ignores plain keys", () => {
     expect(resolveShortcut(key({ key: "Escape" }))).toEqual({ type: "close-overlay" });
     expect(resolveShortcut(key({ key: "a" }))).toBeNull();
+  });
+
+  it("opens the needs-you queue and cycles waiting tabs", () => {
+    expect(resolveShortcut(key({ key: "i", ctrlKey: true, shiftKey: true }))).toEqual({
+      type: "inbox",
+    });
+    expect(resolveShortcut(key({ key: "o", ctrlKey: true, shiftKey: true }))).toEqual({
+      type: "next-waiting",
+    });
+  });
+
+  it("zooms the terminal font and the whole window separately", () => {
+    expect(resolveShortcut(key({ key: "=", ctrlKey: true, code: "Equal" }))).toEqual({
+      type: "zoom-in",
+    });
+    expect(resolveShortcut(key({ key: "+", ctrlKey: true, shiftKey: true }))).toEqual({
+      type: "scale-up",
+    });
+    expect(resolveShortcut(key({ key: "-", ctrlKey: true, code: "Minus" }))).toEqual({
+      type: "zoom-out",
+    });
+    expect(resolveShortcut(key({ key: "_", ctrlKey: true, shiftKey: true }))).toEqual({
+      type: "scale-down",
+    });
+    expect(resolveShortcut(key({ key: "0", ctrlKey: true, code: "Digit0" }))).toEqual({
+      type: "zoom-reset",
+    });
   });
 });
