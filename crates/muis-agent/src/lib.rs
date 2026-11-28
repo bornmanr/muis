@@ -12,7 +12,8 @@
 //! `kind`.
 //!
 //! ```text
-//! usage: muis-agent session <ID> [--dir DIR] [--tab ID] [--socket NAME]
+//! usage: muis-agent session <ID> [--dir DIR] [--todo-done N] [--todo-total N]
+//!                             [--tab ID] [--socket NAME]
 //!        muis-agent clear [--tab ID] [--socket NAME]
 //!        muis-agent open <URL> [--session ses_ID] [--tab ID] [--socket NAME]
 //!        muis-agent report <working|blocked|done|idle> [--agent NAME]
@@ -24,7 +25,8 @@ use muis_core::notify::{
 };
 
 const USAGE: &str = "\
-usage: muis-agent session <ID> [--dir DIR] [--tab ID] [--socket NAME]
+usage: muis-agent session <ID> [--dir DIR] [--todo-done N] [--todo-total N]
+                            [--tab ID] [--socket NAME]
        muis-agent clear [--tab ID] [--socket NAME]
        muis-agent open <URL> [--session ses_ID] [--tab ID] [--socket NAME]
        muis-agent report <working|blocked|done|idle> [--agent NAME]
@@ -60,6 +62,8 @@ struct Cli {
     tab_id: Option<String>,
     socket: Option<String>,
     session: Option<String>,
+    todo_done: Option<u32>,
+    todo_total: Option<u32>,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
@@ -78,6 +82,12 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
             "--session" => cli.session = Some(value()?),
             "--agent" => agent = Some(value()?),
             "--model" => model = Some(value()?),
+            "--todo-done" => {
+                cli.todo_done = Some(value()?.parse().map_err(|_| "todo-done needs a number")?)
+            }
+            "--todo-total" => {
+                cli.todo_total = Some(value()?.parse().map_err(|_| "todo-total needs a number")?)
+            }
             other if other.starts_with('-') => {
                 return Err(format!("unknown argument: {other}"));
             }
@@ -92,8 +102,16 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
             }
         }
     }
+    if let (Some(done), Some(total)) = (cli.todo_done, cli.todo_total) {
+        if done > total {
+            return Err("todo-done cannot exceed todo-total".into());
+        }
+    } else if cli.todo_done.is_some() || cli.todo_total.is_some() {
+        return Err("todo progress needs both --todo-done and --todo-total".into());
+    }
     let saw_session = cli.session.is_some();
     let saw_agent = agent.is_some() || model.is_some();
+    let saw_todos = cli.todo_done.is_some();
     cli.command = Some(match command.as_deref() {
         Some("session") => {
             let id = positional.ok_or("session needs a session id")?;
@@ -157,6 +175,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     if saw_agent && !command_allows_agent {
         return Err("--agent/--model are only valid with report".to_string());
     }
+    if saw_todos && !matches!(cli.command, Some(Command::Session(_))) {
+        return Err("todo progress is only valid with session".to_string());
+    }
     Ok(cli)
 }
 
@@ -190,7 +211,10 @@ pub fn run_with(args: impl IntoIterator<Item = String>) -> i32 {
 
     let result = match cli.command {
         Some(Command::Session(id)) => {
-            let req = AgentSessionRequest::new(Some(id), cli.directory, tab);
+            let mut req = AgentSessionRequest::new(Some(id), cli.directory, tab);
+            if let (Some(done), Some(total)) = (cli.todo_done, cli.todo_total) {
+                req = req.with_todos(done, total);
+            }
             notify::send_agent(&socket, &req)
         }
         Some(Command::Clear) => {
@@ -273,8 +297,29 @@ mod tests {
                 tab_id: Some("t1".into()),
                 socket: Some("s".into()),
                 session: None,
+                todo_done: None,
+                todo_total: None,
             }
         );
+    }
+
+    #[test]
+    fn parses_todo_progress_and_validates_it() {
+        let cli = parse_args(args(&[
+            "session",
+            "ses_abc123",
+            "--todo-done",
+            "2",
+            "--todo-total",
+            "5",
+        ]))
+        .unwrap();
+        assert_eq!(cli.todo_done, Some(2));
+        assert_eq!(cli.todo_total, Some(5));
+        assert!(parse_args(args(&["session", "ses_abc123", "--todo-done", "6", "--todo-total", "5"])).is_err());
+        assert!(parse_args(args(&["session", "ses_abc123", "--todo-done", "1"])).is_err());
+        assert!(parse_args(args(&["session", "ses_abc123", "--todo-done", "x", "--todo-total", "1"])).is_err());
+        assert!(parse_args(args(&["clear", "--todo-done", "1", "--todo-total", "1"])).is_err());
     }
 
     #[test]

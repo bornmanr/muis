@@ -330,6 +330,18 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
   `muis-notify --body "done"` (targets the current tab via `MUIS_TAB_ID`).
   Off-screen tabs badge, and the OS toast fires while muis is unfocused.
   See `docs/archive/notifications.md`.
+- Local assistant: Ctrl+Shift+A (or the mouse icon next to the settings
+  gear, highlighted while the engine is loaded) opens the Snor panel.
+  Choose a GGUF model in settings (download one of the three verified
+  presets, or browse to your own); it needs `llama-server` (Arch:
+  `llama-cpp`). The model runs as a supervised loopback process and text
+  never leaves the machine. One panel serves every session and every
+  prompt carries the sessions card (tabs, cwds, agent states). The
+  system prompt is `~/.config/muis/snor-system.md`, seeded on first use
+  and opened from settings. Explicit read-only lookups: `/git`,
+  `/docs`, `/file <path>`, `/todos`, and `/sessions` (workspace-scoped;
+  opencode todo counts come from the muis plugin). See
+  `docs/snor-plan.md`.
 - Agent state: `muis-agent report <working|blocked|done|idle> [--agent NAME]
   [--model NAME] [--session ses_ID]` tells the tab what the agent is doing.
   `blocked` is the state that cannot be inferred from output — it puts the

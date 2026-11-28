@@ -25,6 +25,81 @@ export interface AppConfig {
   workspaceThemes: Record<string, string>;
   /** Park finished agent tabs after this many idle minutes; 0 disables. */
   parkAfterMinutes: number;
+  /** Local assistant (Snor) settings; the engine is optional. */
+  snor: SnorConfig;
+}
+
+export interface SnorConfig {
+  /** Path to a user-supplied GGUF model; null means unconfigured. */
+  modelPath: string | null;
+  /** Optional override for the `llama-server` binary. */
+  serverPath: string | null;
+  /** Context window per slot. */
+  contextSize: number;
+  /** GPU layers to offload; 0 keeps inference on the CPU. */
+  gpuLayers: number;
+  temperature: number;
+  /** Scrollback lines offered as context; 0 disables scrollback. */
+  contextLines: number;
+  /** Mask likely secrets in attached context before sending/showing it. */
+  scrubSecrets: boolean;
+  /** Docked panel width in pixels. */
+  panelWidth: number;
+}
+
+export function defaultSnorConfig(): SnorConfig {
+  return {
+    modelPath: null,
+    serverPath: null,
+    contextSize: 8192,
+    gpuLayers: 99,
+    temperature: 0.2,
+    contextLines: 0,
+    scrubSecrets: false,
+    panelWidth: 380,
+  };
+}
+
+/** Clamp the Snor context window into a sane range. */
+export function clampSnorContext(value: number): number {
+  if (!Number.isFinite(value)) return defaultSnorConfig().contextSize;
+  return Math.min(131072, Math.max(512, Math.floor(value)));
+}
+
+/** Clamp the docked panel width. */
+export function clampSnorPanelWidth(value: number): number {
+  if (!Number.isFinite(value)) return defaultSnorConfig().panelWidth;
+  return Math.min(900, Math.max(280, Math.floor(value)));
+}
+
+export function snorConfigFromJSON(raw: unknown): SnorConfig {
+  const base = defaultSnorConfig();
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return base;
+  const r = raw as Record<string, unknown>;
+  const text = (v: unknown, fallback: string | null): string | null =>
+    typeof v === "string" && v.trim() ? v.trim() : fallback;
+  return {
+    modelPath: text(r.modelPath, base.modelPath),
+    serverPath: text(r.serverPath, base.serverPath),
+    contextSize:
+      typeof r.contextSize === "number" ? clampSnorContext(r.contextSize) : base.contextSize,
+    gpuLayers:
+      typeof r.gpuLayers === "number" ? Math.min(999, Math.max(0, Math.floor(r.gpuLayers))) : base.gpuLayers,
+    temperature:
+      typeof r.temperature === "number" && r.temperature >= 0 && r.temperature <= 2
+        ? r.temperature
+        : base.temperature,
+    contextLines:
+      typeof r.contextLines === "number"
+        ? Math.min(5000, Math.max(0, Math.floor(r.contextLines)))
+        : base.contextLines,
+    scrubSecrets:
+      typeof r.scrubSecrets === "boolean" ? r.scrubSecrets : base.scrubSecrets,
+    panelWidth:
+      typeof r.panelWidth === "number"
+        ? clampSnorPanelWidth(r.panelWidth)
+        : base.panelWidth,
+  };
 }
 
 /** Accent theme for a workspace: its own, else the global default. */
@@ -63,6 +138,7 @@ export function defaultConfig(): AppConfig {
     statusbar: {},
     workspaceThemes: {},
     parkAfterMinutes: 30,
+    snor: defaultSnorConfig(),
   };
 }
 
@@ -143,6 +219,7 @@ export function configFromJSON(json: string): AppConfig {
       typeof r.parkAfterMinutes === "number" && Number.isFinite(r.parkAfterMinutes)
         ? Math.min(1440, Math.max(0, Math.floor(r.parkAfterMinutes)))
         : base.parkAfterMinutes,
+    snor: snorConfigFromJSON(r.snor),
   };
 }
 

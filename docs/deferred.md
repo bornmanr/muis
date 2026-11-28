@@ -5,10 +5,22 @@ solid and the project is otherwise quiet.
 
 ## On hold until muis is 100% sorted
 
-- **Snor engine.** The side-panel slot API is already in place
-  (`SidePanelRegistry`: register/toggle/single-visible/unregister, see
-  `docs/archive/build-progress.md` Step 6). No panel code exists yet.
-  Plan: `docs/snor-plan.md`. Revisit once the terminal is done.
+- **Snor follow-ups.** The panel, supervisor, and streaming path are
+  implemented (`crates/muis-shell/src/snor.rs`, `src-ui/src/snor.ts`,
+  plan: `docs/snor-plan.md`). Read-only lookups (`/git`, `/docs`,
+  `/file`, `/todos`, `/sessions`) and the verified model catalog are
+  implemented. Still open: model-chosen tools and the unload/idle
+  policy. One conversation per window persists in `snor.json` without
+  the attached terminal context; the system prompt lives in
+  `snor-system.md` and is seeded from the built-in default.
+- **Snor actions.** Next slice after the read-only panel: approval-gated
+  window verbs through the control surface (`ui ls/capture/new-tab/focus`,
+  sending a line to a tab) so Snor can start sessions and hand prompts to
+  the Codex/opencode TUIs already running. No raw shell, every call shown
+  in the transcript before it runs.
+- **neofetch/fastfetch branding.** Add a fastfetch preset/logo for
+  muis/Veldmuis. muis already exports `TERM_PROGRAM=muis` for spawned
+  shells (`crates/muis-worker/src/main.rs`).
 
 ## Removed build paths
 

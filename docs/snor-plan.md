@@ -1,6 +1,8 @@
 # Snor: local AI plan
 
-Status: **proposed / research**. Planning document, not a commitment.
+Status: **phases 1-3 implemented (first slice)**. Planning document with
+the spike results; the panel, supervisor, streaming, and settings are in
+the tree. Remaining work is tracked in `docs/deferred.md`.
 Checked against `main` at `463b078` (2026-10-24); the Phase 0 spike in
 this document ran on that commit.
 
@@ -10,22 +12,39 @@ covers the architecture, a phased build, and the decisions still open.
 
 ## What exists today
 
-- `docs/deferred.md` parks the **Snor engine**: the side-panel slot is
-  ready, the engine is not.
-- The slot exists: `SidePanelRegistry` (`src-ui/src/panels.ts`) with the
-  docked right-side host in `src-ui/src/main.ts` (`panelSlot` at
-  `main.ts:409`, `panelContent`/`renderPanelSlot` at `main.ts:1496-1517`).
-  Nothing is registered yet. The slot is still appended to the column
-  container; it must move into the `.main` row before it can dock on the
-  right.
+- `docs/deferred.md` tracks the remaining Snor work (downloads,
+  persistence, tools).
+- The engine: `crates/muis-shell/src/snor.rs` supervises one
+  `llama-server` child (lazy start, loopback bind, per-launch key,
+  `/health` readiness, `--parallel 1`), streams
+  `/v1/chat/completions`, and kills the child on app exit.
+- The panel: `src-ui/src/main.ts` (mount) + `src-ui/src/snor.ts`
+  (context building). It docks into `.main`, is resizable, and is
+  toggled with `ctrl+shift+a` or the mouse indicator next to settings.
+- Settings: model path, `llama-server` override, context size, GPU
+  layers, attached scrollback lines, opt-in secret masking, and a button
+  that opens the system prompt file.
+- System prompt: `snor-system.md` in the config directory, seeded on
+  first use and edited by hand; the file is the only source of truth.
+- History: one conversation for the whole window is restored from
+  `snor.json`, so switching sessions keeps the same thread. Attached
+  terminal context is kept in memory only and never written.
+- Read-only lookups: `/git`, `/docs`, and `/file <path>` are resolved
+  by the shell inside the workspace. `/todos` and `/sessions` read the
+  opencode index the muis plugin pushes on `todo.updated`. The model
+  cannot choose a path, and nothing can write.
+- Models: settings lists three Apache-2.0 Q4_K_M presets and downloads
+  one only on request, with resume and sha256 verification, into
+  `~/.local/share/muis/models/`. Browse still accepts any GGUF.
+- The slot: `SidePanelRegistry` (`src-ui/src/panels.ts`) with the docked
+  right-side host in `src-ui/src/main.ts`; the dock now lives in the
+  `.main` row and panels provide a mount callback.
 - An earlier agent-integration plan (since removed from the tree) decided
   that a future Snor would run as a **side-panel ACP engine**. The ACP
   pane itself was also removed; muis now integrates external agents only
   through their terminal TUIs and the notification/restore hooks.
-- There is **no** existing plan for llama.cpp, GGUF loading, model
-  download, GPU offload, or local inference anywhere in the docs.
 
-So Snor is a new workstream. It should refine the deferred Snor line, not
+So Snor is a new workstream. It refines the deferred Snor line, not
 replace the terminal-agent work.
 
 ## Goal
@@ -66,8 +85,9 @@ muis-worker: unchanged, still owns every PTY
 
 Rules:
 
-- **One LLM process per app, not per session.** Model load is expensive;
-  share it. Conversations are per workspace, but inference is shared.
+- **One LLM process and one conversation per app, not per session.**
+  Model load is expensive; share it. The panel is the manager over every
+  session, so its thread is shared too.
 - **The UI never talks to llama.cpp directly.** `src-ui/src/panels.ts`
   already states that panels use the same IPC patterns as terminals and
   never touch the network from the UI process. Keep that contract.
@@ -218,12 +238,10 @@ becomes fully agentic.
 
 ## Panel UX (v1)
 
-The dock exists but is not wired: `panelSlot` is appended to `#app` (a
-column), so it renders under the terminal. Move it into `.main` after
-`center`, make it resizable (default 360-420 px), remember the width per
-workspace, and add a toggle shortcut plus a statusbar button.
-`SidePanelRegistry` needs a render callback or event so a registered
-panel can own its body.
+The dock is wired: `panelSlot` sits inside `.main` after `center`, the
+panel is resizable (280-900 px, width persisted globally), and a
+mouse indicator next to the settings gear plus `ctrl+shift+a` toggle it. A registered panel owns
+its body through the `mount` callback on `SidePanelDef`.
 
 Layout:
 
@@ -236,9 +254,19 @@ Layout:
 - unconfigured state: "local AI is not installed or configured" with
   settings and install hints.
 
-One Snor agent and one conversation per workspace in v1. No ACP, no
-multi-agent thread sidebar. Closing the panel does not stop the
+One Snor agent and one shared conversation across sessions in v1. No
+ACP, no multi-agent thread sidebar. Closing the panel does not stop the
 terminal.
+
+Every prompt carries a **sessions card** built from the store: each
+session, its tabs, their working directories and agent states. That is
+what makes Snor usable as a manager over many workers; it costs a few
+hundred tokens and never touches the filesystem.
+
+The **system prompt** is `snor-system.md` in the config directory. The
+shell seeds it on first read and sends it verbatim; an empty file means
+no system prompt. Settings has an **Open prompt file** button that shows
+it in the docked pane, and the panel's payload preview includes it.
 
 Keep `low` as the global default. Workspace and session questions are
 context-heavy: the panel offers a one-click switch to `medium` (and
@@ -460,7 +488,7 @@ make it resizable, and add a toggle. See "Panel UX (v1)".
 - quick actions and slash commands (`/task`, `/todos`, `/sessions`,
   `/docs`, `/diff`, `/worktrees`, `/summarize`);
 - a shortcut and a statusbar/server indicator;
-- per-workspace conversation persistence, restored on reopen.
+- one conversation for the window, restored on reopen.
 
 Context builder (see "Workspace and opencode context"):
 
@@ -488,17 +516,52 @@ download. See "Distribution: optional, like whisper.cpp".
 
 ### Phase 5 - actions (only if wanted)
 
-v1 is read-only. Then, in order:
+v1 is read-only. The intended direction is Snor acting as the manager of
+the window it already lists:
 
 1. "insert this command into the prompt" with an explicit user action;
-2. approval-gated **read-only** tools first (`opencode_sessions`,
-   `opencode_todos`, `read_doc`, `git_status`) so follow-up questions
-   do not need a pre-attached card;
-3. approval-gated write/execute tools (edit, run command);
+2. approval-gated **reads** through the existing control surface
+   (`muis-ctl ui ls/capture`, the daemon socket) so a follow-up question
+   does not need a pre-attached card;
+3. approval-gated **window actions**: `ui new-tab`, `ui focus`, and
+   sending a line to a tab's pty, so Snor can start a session/tab or
+   hand a prompt to the Codex or opencode TUI already running there —
+   it never gets a raw shell, only the verbs `muis-ctl` exposes;
 4. only then a real ACP adapter or a second tool/permission UI.
 
-If Snor must act on files or commands, prefer reintroducing ACP and
-reusing a shared agent surface over building a parallel tool UI.
+Two consequences for the current slice: the panel is one shared
+conversation so it can oversee every session, and every tool call must
+be visible in the transcript with the exact verb and arguments before it
+runs. Approvals, an allowlist and per-call budgets are requirements, not
+polish: the model reads untrusted terminal output and files.
+
+### First action slice (next PR)
+
+No tool protocol and no function calling: any GGUF can emit text. The
+reply may contain **one** action block, which the panel parses and turns
+into an approval card; nothing runs without a click.
+
+```json
+{"do": "tab",   "session": "skemer", "cwd": "/home/x/Projects/skemer"}
+{"do": "focus", "tab": "t3"}
+{"do": "send",  "tab": "t3", "text": "check https://example.com and report"}
+```
+
+Rules for that slice:
+
+- `send` targets only tabs whose agents muis detected (opencode, codex,
+  claude); a bare shell tab is refused. The card shows the exact text.
+- One action per reply; a second block is dropped. No "always allow".
+- Run goes through the same UI ops as `muis-ctl ui` (`new-tab`, `focus`,
+  the pty write), and the outcome is appended to the transcript as
+  context for the next turn.
+- The system prompt says what it may propose, not what it did; the model
+  must never claim an action ran.
+- Every refusal is visible: wrong tab, missing session, unknown verb.
+
+If Snor must act on files or run arbitrary commands, prefer
+reintroducing ACP and reusing a shared agent surface over building a
+parallel tool UI.
 
 ## ACP fork
 
@@ -535,9 +598,8 @@ The Phase 0 spike settles the v1 surface, backend, and distribution:
   fetches implicitly.
 - **Lifecycle:** one shared server per app, lazy start. The unload
   policy (close panel, idle timeout, or keep resident) is still open.
-- **Panel:** right dock, resizable (360-420 px), toggle + statusbar
-  button. The reserved slot must move from the column container into
-  the `.main` row first.
+- **Panel:** right dock, resizable (280-900 px), toggle shortcut and a
+  mouse indicator next to settings. The dock lives in the `.main` row.
 - **Workspace context:** curated `ContextProvider` cards and
   deterministic slash commands in v1. Read-only tools come next; no
   free-form retrieval or model-chosen queries.

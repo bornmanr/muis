@@ -14,10 +14,15 @@ mod bridge;
 mod logging;
 mod persist;
 mod shell_integration;
+mod snor;
+mod snor_models;
+mod snor_prompt;
+mod snor_tools;
 
 use backend::Backend;
 use bridge::{env_for_shell, EventSink, WorkerLaunch, WORKER_EVENT};
 use muis_core::notify::ClientRequest;
+use snor::{ChatRequest, SnorEngine, SnorStatus};
 use tauri::{Emitter, Manager};
 
 /// Locate the worker binary in `dir`. Prefers the plain `muis-worker`
@@ -269,6 +274,24 @@ fn sessions_save(json: String) -> Result<(), String> {
         return Ok(());
     }
     persist::write_json(&muis_core::paths::sessions_file(), &json)
+}
+
+/// Snor conversations: prompts and answers only, never attached terminal
+/// context. Test mode starts empty and never writes.
+#[tauri::command]
+fn snor_history_load() -> Result<String, String> {
+    if test_mode() {
+        return Ok(String::new());
+    }
+    persist::read_text(&muis_core::paths::snor_history_file())
+}
+
+#[tauri::command]
+fn snor_history_save(json: String) -> Result<(), String> {
+    if test_mode() {
+        return Ok(());
+    }
+    persist::write_json(&muis_core::paths::snor_history_file(), &json)
 }
 
 /// Current git branch for a cwd; empty string when not a repo (or git
@@ -666,6 +689,163 @@ fn worker_stop(pool: tauri::State<Backend>, session_id: String) {
     pool.stop_session(&session_id);
 }
 
+/* ---------------- Snor: supervised local llama-server ---------------- */
+
+#[tauri::command]
+fn snor_status(engine: tauri::State<'_, Arc<SnorEngine>>) -> SnorStatus {
+    engine.status()
+}
+
+/// Whether a usable `llama-server` binary is on the machine. The panel
+/// uses this for its install hint instead of starting the engine.
+#[tauri::command]
+fn snor_server_available(server_path: Option<String>) -> bool {
+    SnorEngine::find_server(server_path.as_deref()).is_some()
+}
+
+#[tauri::command]
+async fn snor_start(
+    engine: tauri::State<'_, Arc<SnorEngine>>,
+    model_path: String,
+    ctx_size: u32,
+    gpu_layers: i32,
+    server_path: Option<String>,
+) -> Result<SnorStatus, String> {
+    // Model load can take seconds; keep the webview thread free.
+    let engine = Arc::clone(&engine);
+    tauri::async_runtime::spawn_blocking(move || {
+        engine.start(&model_path, ctx_size, gpu_layers, server_path.as_deref())
+    })
+    .await
+    .map_err(|e| format!("snor start task failed: {e}"))?
+}
+
+#[tauri::command]
+async fn snor_stop(engine: tauri::State<'_, Arc<SnorEngine>>) -> Result<(), String> {
+    let engine = Arc::clone(&engine);
+    tauri::async_runtime::spawn_blocking(move || engine.stop())
+        .await
+        .map_err(|e| format!("snor stop task failed: {e}"))
+}
+
+#[tauri::command]
+fn snor_send(
+    app: tauri::AppHandle,
+    engine: tauri::State<'_, Arc<SnorEngine>>,
+    request: ChatRequest,
+) -> Result<(), String> {
+    engine.send(app, request)
+}
+
+#[tauri::command]
+fn snor_cancel(engine: tauri::State<'_, Arc<SnorEngine>>) {
+    engine.cancel();
+}
+
+/* ---------------- Snor system prompt ---------------- */
+
+/// Path of the user-editable prompt file. Reading it seeds the file when it
+/// is missing, so settings can open a real file on a fresh install.
+#[tauri::command]
+fn snor_prompt_path() -> String {
+    muis_core::paths::snor_prompt_file()
+        .display()
+        .to_string()
+}
+
+#[tauri::command]
+fn snor_prompt_load() -> Result<String, String> {
+    snor_prompt::load(&muis_core::paths::snor_prompt_file())
+}
+
+/* ---------------- Snor read-only workspace lookups ---------------- */
+
+#[tauri::command]
+fn snor_git_status(cwd: String) -> Result<String, String> {
+    snor_tools::git_status(Path::new(&cwd))
+}
+
+#[tauri::command]
+fn snor_list_docs(cwd: String) -> Result<Vec<String>, String> {
+    snor_tools::list_docs(Path::new(&cwd))
+}
+
+#[tauri::command]
+fn snor_read_doc(cwd: String, path: String) -> Result<String, String> {
+    snor_tools::read_doc(Path::new(&cwd), &path, snor_tools::MAX_DOC_BYTES)
+}
+
+/* ---------------- Snor model catalog ---------------- */
+
+#[derive(Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelEvent {
+    id: String,
+    phase: &'static str,
+    received: u64,
+    total: u64,
+    path: Option<String>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+fn snor_models() -> Vec<snor_models::ModelInfo> {
+    snor_models::list(&muis_core::paths::snor_models_dir())
+}
+
+/// Explicit download of one catalog preset. Returns immediately; the UI
+/// follows `snor-model` events for progress and completion.
+#[tauri::command]
+fn snor_model_download(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    let preset = *snor_models::find(&id).ok_or("unknown model preset")?;
+    let dir = muis_core::paths::snor_models_dir();
+    std::thread::spawn(move || {
+        let mut last = std::time::Instant::now();
+        let result = snor_models::download(&dir, &preset, |received, total| {
+            if received == total || last.elapsed() >= std::time::Duration::from_millis(200) {
+                last = std::time::Instant::now();
+                let _ = app.emit(
+                    "snor-model",
+                    ModelEvent {
+                        id: preset.id.into(),
+                        phase: "downloading",
+                        received,
+                        total,
+                        path: None,
+                        error: None,
+                    },
+                );
+            }
+        });
+        let event = match result {
+            Ok(path) => ModelEvent {
+                id: preset.id.into(),
+                phase: "done",
+                received: preset.size,
+                total: preset.size,
+                path: Some(path.to_string_lossy().into_owned()),
+                error: None,
+            },
+            Err(error) => ModelEvent {
+                id: preset.id.into(),
+                phase: "error",
+                received: 0,
+                total: preset.size,
+                path: None,
+                error: Some(error),
+            },
+        };
+        let _ = app.emit("snor-model", event);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn snor_model_delete(id: String) -> Result<(), String> {
+    let preset = *snor_models::find(&id).ok_or("unknown model preset")?;
+    snor_models::delete(&muis_core::paths::snor_models_dir(), &preset)
+}
+
 /// The frontend's answer to a forwarded UI request.
 #[tauri::command]
 fn ui_reply(
@@ -810,6 +990,8 @@ fn main() {
             config_save,
             sessions_load,
             sessions_save,
+            snor_history_load,
+            snor_history_save,
             git_branch,
             install_opencode_plugin,
             opencode_sessions,
@@ -827,6 +1009,20 @@ fn main() {
             worker_spawn,
             worker_send,
             worker_stop,
+            snor_status,
+            snor_server_available,
+            snor_start,
+            snor_stop,
+            snor_send,
+            snor_cancel,
+            snor_git_status,
+            snor_list_docs,
+            snor_read_doc,
+            snor_models,
+            snor_model_download,
+            snor_model_delete,
+            snor_prompt_path,
+            snor_prompt_load,
             ui_reply
         ])
         .setup(|app| {
@@ -869,6 +1065,10 @@ fn main() {
                 env_for_shell(),
             ));
 
+            // Snor stays unstarted until the panel asks for it; managing
+            // the engine here only gives the commands a place to live.
+            app.handle().manage(Arc::new(SnorEngine::new()));
+
             // Notification endpoint for `muis-notify` clients. One per-user
             // socket; each request is forwarded to the frontend, which routes
             // it to the originating tab. Best-effort: a failure here only
@@ -910,8 +1110,14 @@ fn main() {
 
             Ok(())
         })
-        .run(tauri::generate_context!())
-        .expect("muis shell failed to start");
+        .build(tauri::generate_context!())
+        .expect("muis shell failed to start")
+        .run(|handle, event| {
+            if matches!(event, tauri::RunEvent::Exit) {
+                // The engine holds a child process; kill it with the app.
+                handle.state::<Arc<SnorEngine>>().stop();
+            }
+        });
 }
 
 #[cfg(test)]

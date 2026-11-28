@@ -18,12 +18,13 @@ import {
   MUIS_THEME,
   type ThemeSpec,
 } from "./theme";
-import { defaultConfig, configFromJSON, clampScrollback, bellAction, effectiveFontSize, segmentVisible, themeForWorkspace, type AppConfig } from "./config";
+import { defaultConfig, configFromJSON, clampScrollback, bellAction, effectiveFontSize, segmentVisible, themeForWorkspace, clampSnorContext, clampSnorPanelWidth, type AppConfig } from "./config";
 import { clampIndex, filterCommands, type Command } from "./commands";
 import { QueryHistory } from "./history";
 import { WorkerClient, type Transport } from "./worker";
 import { SearchController } from "./search";
 import { SidePanelRegistry } from "./panels";
+import { buildSessionsCard, buildSnorContext, formatBytes, parseSnorHistory, parseSnorSlash, scrubSecrets, serializeSnorHistory, snorModelName, snorPrompt, snorStateLabel, type SnorTurn } from "./snor";
 import { newActivityState, isTabBusy, anyTabBusy, forgetTab } from "./activity";
 import { OscParser, type NotifyEvent } from "./osc";
 import { CommandTracker, tabLabel as tabLabelOf } from "./commandbar";
@@ -267,7 +268,19 @@ interface CliAgentSession {
   directory?: string | null;
   agent?: string | null;
   tab_id?: string | null;
+  todo_done?: number | null;
+  todo_total?: number | null;
 }
+
+/** Latest opencode todo progress per session, pushed by the plugin. */
+interface AgentTodoInfo {
+  session: string;
+  dir: string;
+  title: string;
+  done: number;
+  total: number;
+}
+const agentTodoIndex = new Map<string, AgentTodoInfo>();
 
 /** A `muis-agent open` request forwarded by the shell. */
 interface CliOpenUrl {
@@ -368,9 +381,8 @@ const activity = newActivityState();
 const oscParsers = new Map<string, OscParser>();
 
 /**
- * Reserved extension slot (Snor assistant and future panels). Panels
- * dock right of the terminal; nothing is registered yet, so the slot
- * stays invisible until panel code lands.
+ * Extension slots (the Snor assistant). Panels dock right of the
+ * terminal; the slot stays invisible until one is registered and shown.
  */
 export const sidePanels = new SidePanelRegistry();
 
@@ -543,13 +555,27 @@ newTabBtn.addEventListener("click", () => {
 const gearBtn = el("button", "newtab settings", "⚙") as HTMLButtonElement;
 gearBtn.title = "Settings (ctrl + ,)";
 gearBtn.addEventListener("click", () => openSettings());
+/** Snor mouse indicator next to the settings gear: highlighted when loaded. */
+const snorBtn = document.createElement("button");
+snorBtn.className = "newtab snor-orb";
+snorBtn.title = "Snor local assistant (ctrl + shift + a)";
+snorBtn.setAttribute("aria-label", "Toggle Snor assistant");
+snorBtn.innerHTML =
+  '<svg viewBox="0 0 16 16" width="15" height="15" aria-hidden="true">' +
+  '<circle cx="5.4" cy="4.6" r="2.1"/><circle cx="10.4" cy="4.9" r="1.7"/>' +
+  '<ellipse cx="8" cy="9.4" rx="4.4" ry="3.8"/>' +
+  '<path d="M12.2 11.1c1.5.5 2.1 1.5 1.8 2.6" fill="none" stroke="currentColor" stroke-width="1.1" stroke-linecap="round"/>' +
+  "</svg>";
+snorBtn.addEventListener("click", () => toggleSnor());
+snorBtn.dataset.state = "stopped";
+
 const paneBtn = document.createElement("button");
 paneBtn.className = "newtab pane-toggle";
 paneBtn.title = "Browser pane (ctrl+shift+b)";
 paneBtn.setAttribute("aria-label", "Browser pane");
 paneBtn.append(paneIcon());
 paneBtn.addEventListener("click", () => togglePreview());
-tabbar.append(newTabBtn, tabScroller, paneBtn, gearBtn);
+tabbar.append(newTabBtn, tabScroller, paneBtn, snorBtn, gearBtn);
 const termWrap = document.createElement("div");
 termWrap.className = "term-wrap";
 
@@ -613,13 +639,13 @@ previewEmpty.textContent =
   "No page yet. Type a URL above, or let an agent open one with muis_open_url.";
 previewBody.append(previewEmpty, previewFrame);
 previewSlot.append(previewGrip, previewHead, previewBody);
-mainRow.append(sidebar, center, previewSlot);
 
 const panelSlot = document.createElement("div");
 panelSlot.className = "sidepanel";
 panelSlot.style.display = "none";
 
-app.append(titlebar, mainRow, panelSlot);
+mainRow.append(sidebar, center, previewSlot, panelSlot);
+app.append(titlebar, mainRow);
 
 /* ---------------- titlebar: search + window controls ---------------- */
 
@@ -2100,8 +2126,12 @@ export function panelContent(id: string): HTMLElement | null {
 function renderPanelSlot(): void {
   const id = sidePanels.visible();
   panelSlot.style.display = id ? "flex" : "none";
-  if (!id) return;
+  panelSlot.style.width = `${cfg.snor.panelWidth}px`;
   panelSlot.innerHTML = "";
+  if (!id) return;
+  const grip = el("div", "sidepanel-grip");
+  grip.title = "Drag to resize";
+  grip.addEventListener("pointerdown", (e) => startPanelResize(e));
   const def = sidePanels.list().find((p) => p.id === id);
   const head = el("div", "side-label");
   head.append(el("span", "", def?.title ?? id));
@@ -2113,7 +2143,529 @@ function renderPanelSlot(): void {
   head.append(close);
   const body = el("div", "");
   body.setAttribute("data-panel-body", "");
-  panelSlot.append(head, body);
+  panelSlot.append(grip, head, body);
+  def?.mount?.(body);
+}
+
+/** Persist view settings; test mode and browser preview stay in memory. */
+function startPanelResize(e: PointerEvent): void {
+  e.preventDefault();
+  const startX = e.clientX;
+  const startWidth = panelSlot.getBoundingClientRect().width;
+  const move = (ev: PointerEvent): void => {
+    const width = clampSnorPanelWidth(startWidth + (startX - ev.clientX));
+    panelSlot.style.width = `${width}px`;
+  };
+  const up = (): void => {
+    window.removeEventListener("pointermove", move);
+    window.removeEventListener("pointerup", up);
+    const width = Math.round(panelSlot.getBoundingClientRect().width);
+    cfg = { ...cfg, snor: { ...cfg.snor, panelWidth: clampSnorPanelWidth(width) } };
+    void persistConfig();
+  };
+  window.addEventListener("pointermove", move);
+  window.addEventListener("pointerup", up);
+}
+
+/* ---------------- Snor assistant panel ---------------- */
+
+interface SnorEngineStatus {
+  state: "stopped" | "starting" | "ready" | "streaming" | "error";
+  model: string | null;
+  error: string | null;
+  server: string | null;
+}
+
+let snorStatus: SnorEngineStatus = {
+  state: "stopped",
+  model: null,
+  error: null,
+  server: null,
+};
+let snorServerMissing = false;
+/** One panel for the whole window: every session shares this conversation. */
+const SNOR_CONVERSATION = "global";
+const snorConversations = new Map<string, SnorTurn[]>();
+/** Conversation receiving the current stream, even if the user switches. */
+let snorActive: SnorTurn[] | null = null;
+let snorStatusEl: HTMLElement | null = null;
+let snorConfigEl: HTMLElement | null = null;
+let snorLogEl: HTMLElement | null = null;
+let snorChipsEl: HTMLElement | null = null;
+let snorInputEl: HTMLTextAreaElement | null = null;
+let snorSendEl: HTMLButtonElement | null = null;
+let snorStopEl: HTMLButtonElement | null = null;
+let snorLiveEl: HTMLElement | null = null;
+let snorPreviewEl: HTMLElement | null = null;
+let snorPreviewBtn: HTMLButtonElement | null = null;
+
+function snorConversation(): SnorTurn[] {
+  let list = snorConversations.get(SNOR_CONVERSATION);
+  if (!list) {
+    list = [];
+    snorConversations.set(SNOR_CONVERSATION, list);
+  }
+  return list;
+}
+
+/** Every session and tab, for the manager card the panel always attaches. */
+function snorSessions() {
+  const now = Date.now();
+  const current = store.currentWorkspace();
+  return buildSessionsCard({
+    sessions: store.workspaces.map((ws) => ({
+      name: ws.name,
+      dir: ws.dir,
+      active: ws === current,
+      tabs: ws.tabs.map((tab, index) => ({
+        title: tab.title,
+        cwd: tab.cwd,
+        state: agentStates.stateOf(tab.id, now),
+        active: ws === current && ws.active === index,
+      })),
+    })),
+  });
+}
+
+/** The user-editable system prompt; the shell seeds the file on first read. */
+let snorPromptPath = "";
+let snorPromptText = "";
+
+async function loadSnorPrompt(): Promise<void> {
+  if (!IN_TAURI) return;
+  try {
+    snorPromptText = await invoke<string>("snor_prompt_load");
+    snorPromptPath = await invoke<string>("snor_prompt_path");
+  } catch {
+    /* the panel still works with no system prompt */
+  }
+}
+
+let snorSaveTimer: number | null = null;
+
+/** Debounced save; attached terminal context is never serialized. */
+function scheduleSnorSave(): void {
+  if (!IN_TAURI) return;
+  if (snorSaveTimer !== null) window.clearTimeout(snorSaveTimer);
+  snorSaveTimer = window.setTimeout(() => {
+    snorSaveTimer = null;
+    void invoke("snor_history_save", {
+      json: serializeSnorHistory(snorConversations),
+    }).catch(() => {});
+  }, 400);
+}
+
+/** Load saved conversations once at startup; a corrupt file is empty. */
+async function loadSnorHistory(): Promise<void> {
+  if (!IN_TAURI) return;
+  try {
+    const raw = await invoke<string>("snor_history_load");
+    const saved = parseSnorHistory(raw ?? "");
+    const shared = saved.conversations[SNOR_CONVERSATION];
+    if (shared) {
+      snorConversations.set(SNOR_CONVERSATION, shared);
+    } else {
+      // Earlier builds kept one conversation per workspace; adopt the
+      // longest so upgrading keeps a history in the single panel.
+      const longest = Object.values(saved.conversations).sort(
+        (a, b) => b.length - a.length,
+      )[0];
+      if (longest) snorConversations.set(SNOR_CONVERSATION, longest);
+    }
+    if (sidePanels.visible() === "snor") renderSnor();
+  } catch {
+    /* history is best-effort */
+  }
+}
+
+function toggleSnor(): void {
+  const visible = sidePanels.toggle("snor");
+  renderPanelSlot();
+  if (visible) {
+    snorInputEl?.focus();
+    void refreshSnorStatus();
+  }
+}
+
+function snorBusy(): boolean {
+  return snorStatus.state === "starting" || snorStatus.state === "streaming";
+}
+
+function applySnorStatus(status: SnorEngineStatus): void {
+  snorStatus = status;
+  renderSnor();
+}
+
+async function refreshSnorStatus(): Promise<void> {
+  if (!IN_TAURI) return;
+  try {
+    snorServerMissing = !(await invoke<boolean>("snor_server_available", {
+      serverPath: cfg.snor.serverPath,
+    }));
+    applySnorStatus(await invoke<SnorEngineStatus>("snor_status"));
+  } catch {
+    snorServerMissing = true;
+  }
+}
+
+function snorScrollback(): string[] {  const ws = store.currentWorkspace();
+  const tab = ws?.tabs[ws.active];
+  const view = tab ? views.get(tab.id) : undefined;
+  if (!view) return [];
+  const buf = view.term.buffer.active;
+  const lines: string[] = [];
+  for (let i = 0; i < buf.length; i++) {
+    const line = buf.getLine(i);
+    const text = line ? line.translateToString(true).trimEnd() : "";
+    if (text.trim()) lines.push(text);
+  }
+  return lines;
+}
+
+/** The exact context block the next prompt would send. */
+function currentSnorContext(): { chips: string[]; text: string } {
+  const ws = store.currentWorkspace();
+  const tab = ws?.tabs[ws.active];
+  return buildSnorContext({
+    tabTitle: tab?.title,
+    cwd: tab?.cwd,
+    scrollback: cfg.snor.contextLines > 0 ? snorScrollback() : [],
+    maxLines: cfg.snor.contextLines,
+    scrub: cfg.snor.scrubSecrets,
+  });
+}
+
+interface SnorRead {
+  prompt: string;
+  context: string;
+  source: string;
+}
+
+/**
+ * Resolve the explicit read-only slash commands into prompt + context.
+ * Unknown text passes through; nothing here writes or runs commands the
+ * model chose. `/file` and `/docs` stay inside the workspace.
+ */
+async function resolveSnorRead(text: string): Promise<SnorRead> {
+  const plain: SnorRead = { prompt: text, context: "", source: "" };
+  const slash = parseSnorSlash(text);
+  if (!slash || !IN_TAURI) return plain;
+  const ws = store.currentWorkspace();
+  const cwd = ws?.tabs[ws.active]?.cwd ?? ws?.dir;
+  if (!cwd) throw new Error("no workspace directory to read from");
+  const mask = (value: string): string =>
+    cfg.snor.scrubSecrets ? scrubSecrets(value) : value;
+  if (slash.command === "todos" || slash.command === "sessions") {
+    const dir = store.currentWorkspace()?.dir ?? "";
+    const entries = [...agentTodoIndex.values()].filter((entry) =>
+      dirsCompatible(entry.dir, dir),
+    );
+    const rows = entries.map(
+      (entry) =>
+        `${entry.title || entry.session} (${entry.session}) — ${entry.done}/${entry.total} todos` +
+        (entry.dir ? ` @ ${entry.dir}` : ""),
+    );
+    return {
+      prompt:
+        slash.arg ||
+        (slash.command === "todos"
+          ? "Which tasks are still open?"
+          : "Summarize these opencode sessions."),
+      context: mask(
+        entries.length > 0
+          ? `opencode sessions:\n${rows.join("\n")}`
+          : "opencode sessions:\n(no todo data yet; the muis opencode plugin reports it)",
+      ),
+      source: slash.command === "todos" ? "opencode todos" : "opencode sessions",
+    };
+  }
+  if (slash.command === "git") {
+    const status = await invoke<string>("snor_git_status", { cwd });
+    return {
+      prompt: slash.arg || "Summarize the current repository state.",
+      context: mask(`Repository status:\n${status}`),
+      source: "git status",
+    };
+  }
+  if (slash.command === "docs") {
+    const docs = await invoke<string[]>("snor_list_docs", { cwd });
+    const list = docs.length > 0 ? docs.join("\n") : "(no documentation files found)";
+    return {
+      prompt: slash.arg || "Which docs exist and which look relevant?",
+      context: mask(`Documentation files:\n${list}`),
+      source: `${docs.length} docs`,
+    };
+  }
+  if (!slash.arg) throw new Error("usage: /file <path>");
+  const content = await invoke<string>("snor_read_doc", { cwd, path: slash.arg });
+  return {
+    prompt: "Explain this file.",
+    context: mask(`File ${slash.arg}:\n${content}`),
+    source: `file: ${slash.arg}`,
+  };
+}
+
+async function snorSend(): Promise<void> {  const text = snorInputEl?.value.trim() ?? "";
+  if (!text || snorBusy()) return;
+  if (!cfg.snor.modelPath) {
+    renderSnor();
+    return;
+  }
+  let read: SnorRead;
+  try {
+    read = await resolveSnorRead(text);
+  } catch (err) {
+    snorFailed(err);
+    return;
+  }
+  const sessions = snorSessions();
+  const terminal = currentSnorContext();
+  const context = [sessions.text, terminal.text, read.context].filter(Boolean).join("\n\n");
+  const source =
+    read.source ||
+    [sessions.chips[0], terminal.text ? "terminal" : ""].filter(Boolean).join(" + ");
+  const conversation = snorConversation();
+  conversation.push({
+    role: "user",
+    text: read.prompt,
+    context: context || undefined,
+    source: source || undefined,
+  });
+  conversation.push({ role: "assistant", text: "" });
+  snorActive = conversation;
+  if (snorInputEl) snorInputEl.value = "";
+  renderSnor();
+  try {
+    await loadSnorPrompt();
+    if (snorStatus.state !== "ready") {
+      applySnorStatus(
+        await invoke<SnorEngineStatus>("snor_start", {
+          modelPath: cfg.snor.modelPath,
+          ctxSize: cfg.snor.contextSize,
+          gpuLayers: cfg.snor.gpuLayers,
+          serverPath: cfg.snor.serverPath,
+        }),
+      );
+    }
+    const request = {
+      messages: conversation.slice(0, -1).map((turn) => ({
+        role: turn.role,
+        content: turn.role === "user" ? snorPrompt(turn.text, turn.context ?? "") : turn.text,
+      })),
+      system: snorPromptText,
+      temperature: cfg.snor.temperature,
+    };
+    await invoke("snor_send", { request });
+    scheduleSnorSave();
+  } catch (err) {
+    snorFailed(err);
+  }
+}
+
+function snorFailed(err: unknown): void {
+  const message = err instanceof Error ? err.message : String(err);
+  const conversation = snorActive ?? snorConversation();
+  snorActive = null;
+  const last = conversation[conversation.length - 1];
+  if (last && last.role === "assistant" && !last.text) last.text = `⚠ ${message}`;
+  else conversation.push({ role: "assistant", text: `⚠ ${message}` });
+  snorStatus = { ...snorStatus, state: "error", error: message };
+  renderSnor();
+  scheduleSnorSave();
+}
+
+function snorClear(): void {
+  snorActive = null;
+  snorConversations.set(SNOR_CONVERSATION, []);
+  renderSnor();
+  scheduleSnorSave();
+}
+
+async function chooseSnorModel(): Promise<void> {
+  if (!IN_TAURI) return;
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({
+    multiple: false,
+    directory: false,
+    filters: [{ name: "GGUF model", extensions: ["gguf"] }],
+  });
+  if (typeof picked === "string" && picked.trim()) {
+    cfg = { ...cfg, snor: { ...cfg.snor, modelPath: picked.trim() } };
+    await persistConfig();
+    renderSnor();
+  }
+}
+
+function snorChip(text: string, action?: () => void): HTMLElement {
+  const chip = action ? el("button", "snor-chip", text) : el("span", "snor-chip", text);
+  if (action) chip.addEventListener("click", action);
+  return chip;
+}
+
+function mountSnor(body: HTMLElement): void {
+  body.classList.add("snor");
+  snorStatusEl = el("div", "snor-status");
+  snorConfigEl = el("div", "snor-config");
+  snorLogEl = el("div", "snor-log");
+  snorChipsEl = el("div", "snor-chips");
+
+  snorInputEl = document.createElement("textarea");
+  snorInputEl.className = "snor-input";
+  snorInputEl.placeholder = "Ask about this terminal… (/git, /docs, /file, /todos, /sessions)";
+  snorInputEl.rows = 3;
+  snorInputEl.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      void snorSend();
+    }
+  });
+
+  snorSendEl = el("button", "btn primary", "Send") as HTMLButtonElement;
+  snorSendEl.addEventListener("click", () => void snorSend());
+  snorStopEl = el("button", "btn", "Stop") as HTMLButtonElement;
+  snorStopEl.addEventListener("click", () => {
+    if (IN_TAURI) void invoke("snor_cancel");
+  });
+  const clear = el("button", "btn", "Clear");
+  clear.addEventListener("click", snorClear);
+  const actions = el("div", "snor-actions");
+  actions.append(snorSendEl, snorStopEl, clear);
+
+  const preview = document.createElement("pre");
+  preview.className = "snor-payload";
+  preview.style.display = "none";
+  snorPreviewEl = preview;
+  snorPreviewBtn = el("button", "snor-chip", "show payload") as HTMLButtonElement;
+  snorPreviewBtn.addEventListener("click", async () => {
+    if (!snorPreviewEl || !snorPreviewBtn) return;
+    const showing = snorPreviewEl.style.display !== "none";
+    if (showing) {
+      snorPreviewEl.style.display = "none";
+      snorPreviewBtn.textContent = "show payload";
+      return;
+    }
+    snorPreviewBtn.textContent = "loading…";
+    await loadSnorPrompt();
+    const parts = [
+      `System prompt (${snorPromptPath || "built-in"}):\n${snorPromptText || "(empty)"}`,
+      snorSessions().text,
+      currentSnorContext().text,
+    ];
+    try {
+      const read = await resolveSnorRead(snorInputEl?.value.trim() ?? "");
+      if (read.context) parts.push(read.context);
+    } catch {
+      /* preview is best effort */
+    }
+    snorPreviewEl.textContent = parts.filter(Boolean).join("\n\n") || "(no context attached)";
+    snorPreviewEl.style.display = "block";
+    snorPreviewBtn.textContent = "hide payload";
+  });
+  const payload = el("div", "snor-payload-box");
+  payload.append(snorPreviewBtn, preview);
+
+  body.append(snorStatusEl, snorConfigEl, snorLogEl, snorChipsEl, payload, snorInputEl, actions);
+  renderSnor();
+  void refreshSnorStatus();
+}
+
+function renderSnor(): void {
+  if (!snorStatusEl || !snorLogEl) return;
+  const model = snorModelName(cfg.snor.modelPath);
+  snorStatusEl.textContent = "";
+  const dot = el("span", `snor-dot ${snorStatus.state}`);
+  const label = el("span", "snor-state", snorStateLabel(snorStatus.state));
+  snorStatusEl.append(dot, label, el("span", "snor-model", model));
+  if (snorStatus.error) {
+    const err = el("div", "snor-error", snorStatus.error);
+    snorStatusEl.append(err);
+  }
+
+  if (snorConfigEl) {
+    snorConfigEl.textContent = "";
+    if (!cfg.snor.modelPath) {
+      snorConfigEl.append(
+        el("div", "snor-hint", "No local model configured. Choose a GGUF file to enable Snor."),
+        snorChip("Choose model…", () => void chooseSnorModel()),
+      );
+    } else if (snorServerMissing) {
+      snorConfigEl.append(
+        el(
+          "div",
+          "snor-hint",
+          "llama-server was not found. Install llama-cpp (Arch: llama-cpp plus ggml-vulkan) or set a server path in settings.",
+        ),
+      );
+    }
+  }
+
+  snorLogEl.textContent = "";
+  const conversation = snorConversation();
+  snorLiveEl = null;
+  for (const turn of conversation) {
+    const row = el("div", `snor-msg ${turn.role}`);
+    row.append(el("div", "snor-role", turn.role === "user" ? "you" : "snor"));
+    const text = el("div", "snor-text", turn.text);
+    row.append(text);
+    if (turn.context) {
+      row.append(
+        el("div", "snor-msg-context", `${turn.source ?? "terminal"} context attached (not saved)`),
+      );
+    }
+    snorLogEl.append(row);
+    if (turn.role === "assistant" && turn === conversation[conversation.length - 1]) {
+      snorLiveEl = text;
+    }
+  }
+  snorLogEl.scrollTop = snorLogEl.scrollHeight;
+
+  if (snorChipsEl) {
+    snorChipsEl.textContent = "";
+    const ws = store.currentWorkspace();
+    const tab = ws?.tabs[ws.active];
+    const chips = snorSessions().chips.concat(
+      buildSnorContext({
+        tabTitle: tab?.title,
+        cwd: tab?.cwd,
+        scrollback: [],
+        maxLines: 0,
+      }).chips,
+    );
+    if (cfg.snor.contextLines > 0) chips.push(`up to ${cfg.snor.contextLines} scrollback lines`);
+    snorChipsEl.append(el("span", "snor-chips-label", "context:"));
+    if (chips.length === 0) snorChipsEl.append(el("span", "snor-chip", "none"));
+    else for (const chipText of chips) snorChipsEl.append(snorChip(chipText));
+  }
+
+  if (snorSendEl) snorSendEl.disabled = snorBusy() || !cfg.snor.modelPath;
+  if (snorStopEl) snorStopEl.disabled = !snorBusy();
+  snorBtn.dataset.state = snorStatus.state;
+  snorBtn.classList.toggle("busy", snorBusy());
+  snorBtn.title = `Snor: ${snorStateLabel(snorStatus.state)} (ctrl + shift + a)`;
+}
+
+sidePanels.register({ id: "snor", title: "Snor", mount: mountSnor });
+
+if (IN_TAURI) {
+  void listen<{ text: string }>("snor-token", (event) => {
+    const conversation = snorActive;
+    if (!conversation) return;
+    const last = conversation[conversation.length - 1];
+    if (!last || last.role !== "assistant") return;
+    last.text += event.payload.text;
+    if (snorLiveEl) {
+      snorLiveEl.textContent = last.text;
+      if (snorLogEl) snorLogEl.scrollTop = snorLogEl.scrollHeight;
+    }
+  });
+  void listen("snor-done", () => {
+    snorActive = null;
+    snorStatus = { ...snorStatus, state: "ready", error: null };
+    renderSnor();
+    scheduleSnorSave();
+  });
+  void listen<{ message: string }>("snor-error", (event) => snorFailed(event.payload.message));
+  void listen<SnorEngineStatus>("snor-status", (event) => applySnorStatus(event.payload));
 }
 
 /* ---------------- browser pane ---------------- */
@@ -2393,6 +2945,10 @@ const onShortcut = (e: KeyboardEvent): void => {
       e.preventDefault();
       openPalette();
       break;
+    case "toggle-snor":
+      e.preventDefault();
+      toggleSnor();
+      break;
     case "switch-tab":
       if (action.index < ws.tabs.length) {
         e.preventDefault();
@@ -2586,6 +3142,180 @@ for (const s of ["none", "visual", "audible", "both"]) {
   o.textContent = s;
   optBell.append(o);
 }
+const optSnorModel = document.createElement("input");
+optSnorModel.type = "text";
+optSnorModel.placeholder = "No model selected";
+optSnorModel.title = "Path to a local GGUF model";
+const snorBrowseBtn = document.createElement("button");
+snorBrowseBtn.type = "button";
+snorBrowseBtn.textContent = "Browse…";
+snorBrowseBtn.addEventListener("click", async () => {
+  const { open } = await import("@tauri-apps/plugin-dialog");
+  const picked = await open({
+    multiple: false,
+    directory: false,
+    filters: [{ name: "GGUF model", extensions: ["gguf"] }],
+  });
+  if (typeof picked === "string" && picked.trim()) optSnorModel.value = picked.trim();
+});
+const snorModelRow = document.createElement("div");
+snorModelRow.className = "settings-inline";
+snorModelRow.append(optSnorModel, snorBrowseBtn);
+const snorPromptHint = document.createElement("div");
+snorPromptHint.className = "snor-hint";
+snorPromptHint.textContent = "snor-system.md in the muis config directory";
+const snorPromptOpen = document.createElement("button");
+snorPromptOpen.type = "button";
+snorPromptOpen.textContent = "Open prompt file";
+snorPromptOpen.title = "Open the system prompt in the docked pane";
+snorPromptOpen.addEventListener("click", () => void openSnorPromptFile());
+const snorPromptRow = document.createElement("div");
+snorPromptRow.className = "settings-inline";
+snorPromptRow.append(snorPromptHint, snorPromptOpen);
+
+/** Show the editable prompt in the pane; reading it seeds the file first. */
+async function openSnorPromptFile(): Promise<void> {
+  if (!IN_TAURI) return;
+  await loadSnorPrompt();
+  closeSettings();
+  try {
+    const url = await shellCall<string>("view_file", { path: snorPromptPath });
+    if (!openPreview(url)) window.alert(`Cannot open ${snorPromptPath} in the pane`);
+  } catch (e) {
+    window.alert(`Cannot open ${snorPromptPath}: ${String(e)}`);
+  }
+}
+
+const optSnorServer = document.createElement("input");
+optSnorServer.type = "text";
+optSnorServer.placeholder = "llama-server (from PATH)";
+optSnorServer.title = "Optional llama-server binary override";
+const optSnorContext = document.createElement("input");
+optSnorContext.type = "number";
+optSnorContext.min = "512";
+optSnorContext.max = "131072";
+optSnorContext.step = "512";
+optSnorContext.title = "Context window, per slot";
+const optSnorGpu = document.createElement("input");
+optSnorGpu.type = "number";
+optSnorGpu.min = "0";
+optSnorGpu.max = "999";
+optSnorGpu.title = "GPU layers offloaded; 0 = CPU only";
+const optSnorLines = document.createElement("input");
+optSnorLines.type = "number";
+optSnorLines.min = "0";
+optSnorLines.max = "5000";
+optSnorLines.step = "50";
+optSnorLines.title = "Trailing scrollback lines attached to each prompt";
+const optSnorScrub = document.createElement("input");
+optSnorScrub.type = "checkbox";
+optSnorScrub.title = "Mask likely secrets in attached context";
+
+interface SnorModelInfo {
+  id: string;
+  label: string;
+  file: string;
+  size: number;
+  sha256: string;
+  license: string;
+  installed: boolean;
+  partial: number;
+  path: string;
+}
+
+interface SnorModelEvent {
+  id: string;
+  phase: "downloading" | "done" | "error";
+  received: number;
+  total: number;
+  path: string | null;
+  error: string | null;
+}
+
+const snorModelsBox = document.createElement("div");
+snorModelsBox.className = "snor-models";
+let snorModelInfos: SnorModelInfo[] = [];
+const snorModelProgress = new Map<string, { received: number; total: number }>();
+
+async function loadSnorModels(): Promise<void> {
+  if (!IN_TAURI) return;
+  try {
+    snorModelInfos = await invoke<SnorModelInfo[]>("snor_models");
+  } catch {
+    snorModelInfos = [];
+  }
+  renderSnorModels();
+}
+
+function renderSnorModels(): void {
+  snorModelsBox.textContent = "";
+  if (snorModelInfos.length === 0) {
+    snorModelsBox.append(el("div", "snor-hint", "Model catalog unavailable."));
+    return;
+  }
+  for (const model of snorModelInfos) {
+    const row = el("div", "snor-model-row");
+    const info = el("div", "snor-model-info");
+    info.append(
+      el("div", "snor-model-name", model.label),
+      el("div", "snor-model-meta", `${formatBytes(model.size)} · ${model.license}`),
+    );
+    row.append(info);
+    const progress = snorModelProgress.get(model.id);
+    if (progress) {
+      const pct = progress.total > 0 ? Math.round((progress.received / progress.total) * 100) : 0;
+      row.append(el("span", "snor-model-progress", `${pct}%`));
+    } else if (model.installed) {
+      const use = el("button", "btn", "Use") as HTMLButtonElement;
+      use.addEventListener("click", () => {
+        optSnorModel.value = model.path;
+        cfg = { ...cfg, snor: { ...cfg.snor, modelPath: model.path } };
+        void persistConfig();
+      });
+      const remove = el("button", "btn danger", "Delete") as HTMLButtonElement;
+      remove.addEventListener("click", () => {
+        void invoke("snor_model_delete", { id: model.id })
+          .then(() => loadSnorModels())
+          .catch(() => loadSnorModels());
+      });
+      row.append(use, remove);
+    } else {
+      const download = el("button", "btn", model.partial > 0 ? "Resume" : "Download") as HTMLButtonElement;
+      download.addEventListener("click", () => {
+        snorModelProgress.set(model.id, { received: model.partial, total: model.size });
+        renderSnorModels();
+        void invoke("snor_model_download", { id: model.id }).catch(() => {
+          snorModelProgress.delete(model.id);
+          renderSnorModels();
+        });
+      });
+      row.append(download);
+    }
+    snorModelsBox.append(row);
+  }
+}
+
+if (IN_TAURI) {
+  void listen<SnorModelEvent>("snor-model", (event) => {
+    const update = event.payload;
+    if (update.phase === "downloading") {
+      snorModelProgress.set(update.id, {
+        received: update.received,
+        total: update.total,
+      });
+      renderSnorModels();
+      return;
+    }
+    snorModelProgress.delete(update.id);
+    if (update.phase === "done" && update.path) {
+      optSnorModel.value = update.path;
+      cfg = { ...cfg, snor: { ...cfg.snor, modelPath: update.path } };
+      void persistConfig();
+      renderSnor();
+    }
+    void loadSnorModels();
+  });
+}
 const SEGMENTS: [string, string][] = [
   ["session", "session"],
   ["cwd", "cwd"],
@@ -2631,6 +3361,16 @@ settingsBody.append(
   settingsSection("Statusbar", [
     settingsBlock("Visible segments", segBox),
   ]),
+  settingsSection("Snor (local assistant)", [
+    settingsRow("System prompt", snorPromptRow),
+    settingsRow("Model (.gguf)", snorModelRow),
+    settingsBlock("Model catalog", snorModelsBox),
+    settingsRow("llama-server", optSnorServer),
+    settingsRow("Context size", optSnorContext),
+    settingsRow("GPU layers", optSnorGpu),
+    settingsRow("Scrollback lines", optSnorLines),
+    settingsRow("Mask secrets", optSnorScrub),
+  ]),
 );
 settingsOverlay.append(settingsBox);
 document.body.append(settingsOverlay);
@@ -2644,6 +3384,14 @@ function openSettings(): void {
   optCursorStyle.value = cfg.cursorStyle;
   optCursorBlink.checked = cfg.cursorBlink;
   optBell.value = cfg.bell;
+  snorPromptHint.textContent = snorPromptPath || "snor-system.md (created on first use)";
+  optSnorModel.value = cfg.snor.modelPath ?? "";
+  optSnorServer.value = cfg.snor.serverPath ?? "";
+  optSnorContext.value = cfg.snor.contextSize.toString();
+  optSnorGpu.value = cfg.snor.gpuLayers.toString();
+  optSnorLines.value = cfg.snor.contextLines.toString();
+  optSnorScrub.checked = cfg.snor.scrubSecrets;
+  void loadSnorModels();
   for (const [id, cb] of Object.entries(segOpts)) {
     cb.checked = segmentVisible(cfg.statusbar, id);
   }
@@ -2691,6 +3439,16 @@ async function applySettings(): Promise<void> {
     ),
     workspaceThemes: cfg.workspaceThemes,
     parkAfterMinutes: cfg.parkAfterMinutes,
+    snor: {
+      ...cfg.snor,
+      modelPath: optSnorModel.value.trim() || null,
+      serverPath: optSnorServer.value.trim() || null,
+      contextSize: clampSnorContext(Number(optSnorContext.value)),
+      gpuLayers: Math.max(0, Math.floor(Number(optSnorGpu.value)) || 0),
+      contextLines: Math.max(0, Math.floor(Number(optSnorLines.value)) || 0),
+      scrubSecrets: optSnorScrub.checked,
+      panelWidth: clampSnorPanelWidth(cfg.snor.panelWidth),
+    },
   };
   if (BACKEND) {
     lastConfigRaw = JSON.stringify(cfg);
@@ -2768,6 +3526,7 @@ function openPalette(): void {
   };
   if (ws) {
     add("new-tab", "New terminal tab", () => addShellTab(ws));
+    add("snor", "Toggle Snor assistant", () => toggleSnor());
     add("new-agent-tab", "New agent tab…", () => {
       const task = window.prompt("Task for opencode");
       if (task?.trim()) void newAgentTab(task.trim());
@@ -3579,6 +4338,18 @@ function applyNotification(tab: Tab, ev: NotifyEvent): boolean {
 /** A `muis-agent session` report forwarded by the shell. */
 function handleAgentSession(req: CliAgentSession): void {
   if (!req?.tab_id) return;
+  if (req.session) {
+    const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === req.tab_id));
+    const tab = ws?.tabs.find((t) => t.id === req.tab_id);
+    const known = agentTodoIndex.get(req.session);
+    agentTodoIndex.set(req.session, {
+      session: req.session,
+      dir: req.directory ?? known?.dir ?? "",
+      title: tab?.agentTitle ?? known?.title ?? "",
+      done: req.todo_done ?? known?.done ?? 0,
+      total: req.todo_total ?? known?.total ?? 0,
+    });
+  }
   if (
     applyAgentReport(store.workspaces, req.tab_id, req.session, req.directory, req.agent) !==
     "ignored"
@@ -4060,6 +4831,10 @@ async function init(): Promise<void> {
     } catch {
       reportDebugStage("config-load-failed");
     }
+    // Saved Snor conversations are state; a corrupt file starts empty.
+    await loadSnorHistory();
+    // The system prompt is a config file; reading it seeds it if missing.
+    await loadSnorPrompt();
     // Restore where we left off. A corrupt file starts fresh, never broken.
     try {
       const saved = await shellCall<string>("sessions_load");

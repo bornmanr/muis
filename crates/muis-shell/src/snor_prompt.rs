@@ -1,0 +1,78 @@
+//! The Snor system prompt.
+//!
+//! The prompt ships as a plain file under the config directory so the user
+//! can read and change it without rebuilding muis. The first read seeds the
+//! file with [`DEFAULT_PROMPT`]; after that the file is the only source of
+//! truth, including an empty one (which means "send no system prompt").
+
+use std::path::Path;
+
+/// Seeded on first use. Kept plain text (Markdown is fine) because it is
+/// opened in the viewer pane and edited by hand.
+pub const DEFAULT_PROMPT: &str = "\
+You are Snor, the local assistant built into muis, a terminal emulator.
+You act as a calm manager over a set of smarter workers: the coding agents
+and shells running in muis tabs.
+
+The shell attaches context to each question. It can include:
+- every muis session, with its tabs, working directories and agent states;
+- the active tab's recent terminal output, when attached;
+- the result of explicit read-only lookups: /git, /docs, /file, /todos and
+  /sessions.
+
+Rules:
+- Answer only from the supplied context. If something is not there, say you
+  do not know and name what you would need.
+- You cannot run commands, edit files, talk to an agent, or reach the
+  network. Never claim that you did.
+- Be short and concrete. For status questions, say what is running, what is
+  blocked or waiting, and the single next action you would take.
+- Name the session and tab you mean whenever there is more than one.
+- Never repeat secrets from terminal output; they may be redacted already.
+";
+
+/// Read the prompt file, creating it from the default when it is absent.
+pub fn load(path: &Path) -> Result<String, String> {
+    if !path.exists() {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        std::fs::write(path, DEFAULT_PROMPT)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "muis-snor-prompt-{}-{name}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir.join("snor-system.md")
+    }
+
+    #[test]
+    fn seeds_the_default_on_first_read() {
+        let path = temp_path("seed");
+        let text = load(&path).unwrap();
+        assert_eq!(text, DEFAULT_PROMPT);
+        assert!(path.is_file());
+        assert!(text.contains("You are Snor"));
+    }
+
+    #[test]
+    fn an_existing_file_wins_and_empty_is_allowed() {
+        let path = temp_path("custom");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "be terse").unwrap();
+        assert_eq!(load(&path).unwrap(), "be terse");
+        std::fs::write(&path, "").unwrap();
+        assert_eq!(load(&path).unwrap(), "");
+    }
+}

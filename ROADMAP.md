@@ -47,6 +47,18 @@ Legend: `[x]` settled+locked · `[~]` decided, needs test · `[ ]` open.
 - [x] NVIDIA workarounds: `WEBKIT_DISABLE_DMABUF_RENDERER=1` at startup
       unless overridden (unit-tested), and xterm uses the WebGL renderer
       with automatic fallback to canvas
+- [x] Snor assistant slice: side panel docked into `.main`, resizable
+      per workspace width, supervised `llama-server` child (lazy start,
+      loopback + per-launch key, `/health`), streamed chat with stop,
+      explicit terminal context, and settings for model/server paths
+- [x] Snor conversations persist per workspace (`snor.json`); attached
+      terminal context is never written to disk
+- [x] Snor read-only workspace lookups (`/git`, `/docs`, `/file`) are
+      workspace-scoped; no model-chosen paths and no writes
+- [x] Snor model catalog: three verified presets download on request
+      with resume and sha256 checks; weights are never bundled
+- [x] Snor `/todos` and `/sessions` read the opencode index pushed by
+      the muis plugin (`todo.updated` -> `muis-agent --todo-done/--todo-total`)
 
 ## Queue (agreed, in order)
 
@@ -104,4 +116,6 @@ Legend: `[x]` settled+locked · `[~]` decided, needs test · `[ ]` open.
 
 Parked until the terminal itself is polished. See `docs/deferred.md`:
 
-- Snor engine (slot API is ready)
+- Snor follow-ups (plan: `docs/snor-plan.md`): model-chosen tools and
+  the unload/idle policy
+- neofetch/fastfetch branding
