@@ -20,6 +20,8 @@ import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { openBrowser } from "./open.mjs";
+
 const IS_WIN = process.platform === "win32";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
@@ -124,20 +126,14 @@ function portFree(port) {
   });
 }
 
-function openBrowser(url) {
-  const [command, args] = IS_WIN
-    ? ["cmd", ["/c", "start", "", url]]
-    : process.platform === "darwin"
-      ? ["open", [url]]
-      : ["xdg-open", [url]];
-  spawn(command, args, { windowsHide: true, detached: true, stdio: "ignore" }).unref();
-}
-
 function parse(argv) {
-  const options = { port: null, passthrough: [] };
+  const options = { port: null, app: false, passthrough: [] };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--port") options.port = Number(argv[++i]);
-    else options.passthrough.push(argv[i]);
+    else {
+      if (argv[i] === "--app") options.app = true;
+      options.passthrough.push(argv[i]);
+    }
   }
   return options;
 }
@@ -160,7 +156,9 @@ async function main() {
   if (port !== 0 && !(await portFree(port))) {
     const url = `http://127.0.0.1:${port}/`;
     console.log(`muis is already running: ${url}`);
-    if (!options.passthrough.includes("--no-open")) openBrowser(url);
+    if (!options.passthrough.includes("--no-open")) {
+      openBrowser(url, { app: options.app });
+    }
     return;
   }
 
