@@ -9,6 +9,7 @@
   "files": [
     "launch.mjs",
     "muis-server.mjs",
+    "open.mjs",
     "dist",
     "opencode-plugin"
   ],

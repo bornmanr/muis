@@ -27,6 +27,8 @@ import { fileURLToPath } from "node:url";
 import nodePty from "node-pty";
 import { WebSocketServer } from "ws";
 
+import { openBrowser } from "./open.mjs";
+
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const IS_WIN = process.platform === "win32";
 const USE = "node muis-server.mjs (no compiled binary)";
@@ -44,6 +46,7 @@ function parseArgs(argv) {
   const options = {
     port: 0,
     open: true,
+    app: false,
     testmode: false,
     root: defaultRoot(),
     daemon: "auto",
@@ -52,6 +55,7 @@ function parseArgs(argv) {
     const arg = argv[i];
     if (arg === "--port") options.port = Number(argv[++i]);
     else if (arg === "--no-open") options.open = false;
+    else if (arg === "--app") options.app = true;
     else if (arg === "--testmode") options.testmode = true;
     else if (arg === "--root") options.root = path.resolve(argv[++i]);
     else if (arg === "--daemon") options.daemon = path.resolve(argv[++i]);
@@ -59,10 +63,11 @@ function parseArgs(argv) {
     else if (arg === "-h" || arg === "--help") {
       console.log(
         `${USE}\n\n` +
-          "usage: node muis-server.mjs [--port N] [--no-open] [--testmode] [--root DIR]\n" +
+          "usage: node muis-server.mjs [--port N] [--no-open] [--app] [--testmode] [--root DIR]\n" +
           "                            [--daemon PATH | --no-daemon]\n\n" +
           "  --port N    listen port (default: the OS picks one)\n" +
           "  --no-open   do not launch a browser\n" +
+          "  --app       open a Chromium/Edge app window instead of a tab\n" +
           "  --testmode  fresh sessions, nothing persisted, separate notify pipe\n" +
           "  --root DIR  frontend bundle directory (default: src-ui/dist)\n" +
           "  --daemon P  attach to the muis-daemon at socket P\n" +
@@ -1359,8 +1364,7 @@ async function main() {
   log("info", `serving on port ${port}`);
 
   if (options.open) {
-    const opener = IS_WIN ? ["cmd", ["/c", "start", "", url]] : process.platform === "darwin" ? ["open", [url]] : ["xdg-open", [url]];
-    spawn(opener[0], opener[1], { windowsHide: true, detached: true, stdio: "ignore" }).unref();
+    openBrowser(url, { app: options.app });
   }
 
   const shutdown = () => {

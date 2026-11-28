@@ -59,6 +59,7 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 22
+          registry-url: "https://registry.npmjs.org"
           cache: npm
           cache-dependency-path: src-ui/package-lock.json
       - run: npm ci
@@ -85,7 +86,14 @@ jobs:
         working-directory: node-host
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-        run: npm publish --access public
+        run: |
+          set -euo pipefail
+          version=$(node -p "require('./package.json').version")
+          if npm view "muis-cli@${version}" version >/dev/null 2>&1; then
+            echo "muis-cli@${version} is already published; skipping"
+          else
+            npm publish --access public
+          fi
 
   # The Linux tarball is the artifact Veldmuis repackages as veldmuis-muis.
   linux-tarball:
