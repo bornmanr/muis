@@ -591,13 +591,12 @@ previewEmpty.textContent =
   "No page yet. Type a URL above, or let an agent open one with muis_open_url.";
 previewBody.append(previewEmpty, previewFrame);
 previewSlot.append(previewGrip, previewHead, previewBody);
-mainRow.append(sidebar, center, previewSlot);
 
 const panelSlot = document.createElement("div");
 panelSlot.className = "sidepanel";
 panelSlot.style.display = "none";
 
-mainRow.append(sidebar, center, panelSlot);
+mainRow.append(sidebar, center, previewSlot, panelSlot);
 app.append(titlebar, mainRow);
 
 /* ---------------- titlebar: search + window controls ---------------- */
