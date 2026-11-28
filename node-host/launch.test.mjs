@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { isMainModule, needsBuild, newestMtime } from "./launch.mjs";
+import { isMainModule, needsBuild, newestMtime, serverArgs, wantsNative } from "./launch.mjs";
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "muis-launch-"));
@@ -60,4 +60,19 @@ test("the entry guard accepts the real path and rejects a different script", () 
   assert.equal(isMainModule("/repo/node-host/launch.mjs", "/repo/node-host/launch.mjs"), true);
   assert.equal(isMainModule("/repo/node-host/launch.mjs", "/repo/node-host/other.mjs"), false);
   assert.equal(isMainModule(undefined, "/repo/node-host/launch.mjs"), false);
+});
+
+test("Windows defaults to the native window and --app/--tab opt out", () => {
+  assert.equal(wantsNative({}, "win32"), true);
+  assert.equal(wantsNative({ native: true }, "linux"), true);
+  assert.equal(wantsNative({ app: true }, "win32"), false);
+  assert.equal(wantsNative({ tab: true }, "win32"), false);
+  assert.equal(wantsNative({}, "linux"), false);
+});
+
+test("native mode tells the server not to open its own window", () => {
+  const native = serverArgs({ port: 7800, dist: "/d", capture: true });
+  assert.ok(native.includes("--no-open"));
+  const tab = serverArgs({ port: 7800, dist: "/d", capture: false });
+  assert.equal(tab.includes("--no-open"), false);
 });

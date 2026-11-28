@@ -48,7 +48,7 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
-  # The npm package is the Windows path: `npm i -g muis-cli`, no compiled
+  # The npm package is the Windows path: `npm i -g @veldmuis/muis`, no compiled
   # binary and no checkout. Like the tarball, only a tagged main publishes it.
   npm-package:
     name: npm package
@@ -89,8 +89,8 @@ jobs:
         run: |
           set -euo pipefail
           version=$(node -p "require('./package.json').version")
-          if npm view "muis-cli@${version}" version >/dev/null 2>&1; then
-            echo "muis-cli@${version} is already published; skipping"
+          if npm view "@veldmuis/muis@${version}" version >/dev/null 2>&1; then
+            echo "@veldmuis/muis@${version} is already published; skipping"
           else
             npm publish --access public
           fi

@@ -7,10 +7,13 @@
  * it shows up. Doing it here means the daily "open muis" step is one command
  * and the bundle can never be stale.
  *
- *   node node-host/launch.mjs [--port N] [--no-open] [--testmode] [--root DIR]
+ *   node node-host/launch.mjs [--port N] [--no-open] [--tab|--app|--native]
+ *                              [--testmode] [--root DIR]
  *
  * A default port is supplied (7800) so a bookmark keeps working across runs;
- * pass `--port` to override, or `--port 0` to let the OS choose.
+ * pass `--port` to override, or `--port 0` to let the OS choose. Windows
+ * defaults to the native window; `--app` uses Edge/Chrome app mode and
+ * `--tab` forces a normal browser tab.
  */
 
 import { spawn } from "node:child_process";
@@ -21,6 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { openBrowser } from "./open.mjs";
+import { openNativeWindow } from "./native.mjs";
 
 const IS_WIN = process.platform === "win32";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -28,6 +32,18 @@ const REPO = path.resolve(HERE, "..");
 const UI = path.join(REPO, "src-ui");
 const HOST = path.join(HERE, "muis-server.mjs");
 const DEFAULT_PORT = 7800;
+const USAGE = `usage: muis [--port N] [--no-open] [--tab|--app|--native]
+            [--testmode] [--root DIR]
+
+  --port N          listen port (default: 7800; 0 lets the OS choose)
+  --no-open         run the host without opening a window
+  --native          open a native WebView2/WebKit window (default on Windows)
+  --app             open an Edge/Chrome app window instead
+  --tab             open a normal browser tab
+  --testmode        fresh sessions, nothing persisted
+  --root DIR        frontend bundle directory
+  --notify-command  print the Codex notify entry for this install`;
+
 /** A published package ships the built bundle inside the package. */
 const PACKED_DIST = path.join(HERE, "dist");
 /** A source checkout builds it under `src-ui`. */
@@ -127,15 +143,106 @@ function portFree(port) {
 }
 
 function parse(argv) {
-  const options = { port: null, app: false, passthrough: [] };
+  const options = { port: null, app: false, tab: false, native: false, passthrough: [] };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--port") options.port = Number(argv[++i]);
     else {
       if (argv[i] === "--app") options.app = true;
-      options.passthrough.push(argv[i]);
+      if (argv[i] === "--tab") options.tab = true;
+      if (argv[i] === "--native") options.native = true;
+      if (argv[i] !== "--native" && argv[i] !== "--tab") options.passthrough.push(argv[i]);
     }
   }
   return options;
+}
+
+/**
+ * Whether to try the native window before falling back. Windows defaults to
+ * it because the browser tab is the only other option there; `--app` and
+ * `--tab` opt out. Other platforms keep the tab default and use `--native`
+ * explicitly.
+ */
+export function wantsNative(options, platform = process.platform) {
+  if (options.native) return true;
+  return platform === "win32" && !options.app && !options.tab;
+}
+
+/** Start the browser host in a child node process. */
+/** The argv for the browser host child. */
+export function serverArgs({ port, dist, passthrough = [], capture = false }) {
+  return [
+    HOST,
+    "--port",
+    String(port),
+    "--root",
+    dist,
+    // The launcher owns the window in native mode; the server must not
+    // also open a tab.
+    ...(capture ? ["--no-open"] : []),
+    ...passthrough,
+  ];
+}
+
+/** Start the browser host in a child node process. */
+function startServer({ port, dist, passthrough, capture }) {
+  const args = serverArgs({ port, dist, passthrough, capture });
+  const child = spawn(process.execPath, args, {
+    stdio: capture ? ["ignore", "pipe", "inherit"] : "inherit",
+  });
+  const forward = (signal) => () => child.kill(signal);
+  process.on("SIGINT", forward("SIGINT"));
+  process.on("SIGTERM", forward("SIGTERM"));
+  return child;
+}
+
+/** Wait for the banner and return the tokenised URL. */
+function serverUrl(child) {
+  return new Promise((resolve, reject) => {
+    let output = "";
+    const timer = setTimeout(
+      () => reject(new Error("the server did not announce its URL")),
+      20_000,
+    );
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+      process.stdout.write(chunk);
+      const match = output.match(/muis serve: (http:\/\/127\.0\.0\.1:\d+\/\?t=[0-9a-f]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    });
+    child.once("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
+    child.once("exit", (code) => {
+      clearTimeout(timer);
+      reject(new Error(`the server exited ${code}`));
+    });
+  });
+}
+
+async function openNative(url, child) {
+  const win = await openNativeWindow(url, {
+    onClose: () => {
+      child?.kill();
+    },
+    onError: (error) => {
+      console.warn(`muis: native window unavailable (${error.message})`);
+    },
+  });
+  if (!win) {
+    console.warn("muis: opening a Chromium/Edge app window instead");
+    openBrowser(url, { app: true });
+    return null;
+  }
+  if (process.env.MUIS_LOG === "debug") {
+    win.onPageLoad?.((event, pageUrl) => {
+      console.log(`muis native: ${event} ${pageUrl}`);
+    });
+  }
+  return win;
 }
 
 async function main() {
@@ -143,6 +250,7 @@ async function main() {
   const port = options.port ?? DEFAULT_PORT;
   const dist = resolveDist();
   const checkout = isCheckout();
+  const noOpen = options.passthrough.includes("--no-open");
 
   // Prints the Codex `notify` entry for this install, so a global npm path
   // never has to be guessed. JSON string escaping is also valid TOML.
@@ -151,13 +259,23 @@ async function main() {
     return;
   }
 
+  if (options.passthrough.includes("-h") || options.passthrough.includes("--help")) {
+    console.log(USAGE);
+    return;
+  }
+
   // A second double-click should bring the window back, not start a second
   // server on a different port.
   if (port !== 0 && !(await portFree(port))) {
     const url = `http://127.0.0.1:${port}/`;
     console.log(`muis is already running: ${url}`);
-    if (!options.passthrough.includes("--no-open")) {
-      openBrowser(url, { app: options.app });
+    if (!noOpen) {
+      if (wantsNative(options)) {
+        const win = await openNative(url);
+        if (win) win.onClose(() => process.exit(0));
+      } else {
+        openBrowser(url, { app: options.app });
+      }
     }
     return;
   }
@@ -176,12 +294,32 @@ async function main() {
     await run("npm", ["run", "build"], UI);
   }
 
-  const args = [HOST, "--port", String(port), "--root", dist, ...options.passthrough];
-  const child = spawn(process.execPath, args, { stdio: "inherit" });
-  const forward = (signal) => () => child.kill(signal);
-  process.on("SIGINT", forward("SIGINT"));
-  process.on("SIGTERM", forward("SIGTERM"));
-  child.on("exit", (code) => process.exit(code ?? 0));
+  const useNative = wantsNative(options) && !noOpen;
+  const passthrough = useNative
+    ? options.passthrough.filter((arg) => arg !== "--app")
+    : options.passthrough;
+  const child = startServer({ port, dist, passthrough, capture: useNative });
+  let nativeWindow = null;
+  child.on("exit", (code) => {
+    nativeWindow?.close();
+    process.exit(code ?? 0);
+  });
+
+  if (useNative) {
+    let url;
+    try {
+      url = await serverUrl(child);
+    } catch (error) {
+      console.error(`muis: ${error.message}`);
+      child.kill();
+      return;
+    }
+    nativeWindow = await openNative(url, child);
+    if (!nativeWindow) {
+      // The app-window fallback keeps the server alive through this child.
+      console.warn(`muis: open ${url} to keep using this instance`);
+    }
+  }
 }
 
 // Only run when executed, so the tests can import the helpers. npm installs

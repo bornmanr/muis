@@ -25,6 +25,7 @@ export function payloadPaths(here = HERE, repo = REPO) {
     plugin: path.join(repo, "crates", "muis-shell", "opencode-plugin"),
     readme: path.join(repo, "README.md"),
     license: path.join(repo, "LICENSE"),
+    icon: path.join(repo, "src-ui", "src", "assets", "muis.png"),
   };
 }
 
@@ -42,10 +43,11 @@ export async function assemble(here = HERE) {
   await cp(paths.plugin, path.join(here, "opencode-plugin"), { recursive: true });
   await copyFile(paths.readme, path.join(here, "README.md"));
   await copyFile(paths.license, path.join(here, "LICENSE"));
+  if (existsSync(paths.icon)) await copyFile(paths.icon, path.join(here, "muis.png"));
 }
 
 export async function clean(here = HERE) {
-  for (const name of ["dist", "opencode-plugin", "README.md", "LICENSE"]) {
+  for (const name of ["dist", "opencode-plugin", "README.md", "LICENSE", "muis.png"]) {
     await rm(path.join(here, name), { recursive: true, force: true });
   }
 }

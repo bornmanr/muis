@@ -1164,6 +1164,8 @@ async function main() {
 
   const state = { testmode: options.testmode };
   const clients = new Set();
+  /** In-process pools that must be stopped on shutdown (no daemon). */
+  const pools = new Set();
 
   // In daemon mode every browser tab shares one worker pool, so closing a
   // tab only detaches. Without a daemon (Windows, or none running) the old
@@ -1329,6 +1331,7 @@ async function main() {
     const pool = createPool((frame) => {
       if (ws.readyState === 1) ws.send(JSON.stringify(frame));
     }, socketName, ptyEnv);
+    pools.add(pool);
     ws.on("message", (data) => {
       if (readOnly) {
         let message;
@@ -1343,6 +1346,7 @@ async function main() {
     });
     ws.on("close", () => {
       clients.delete(ws);
+      pools.delete(pool);
       log("info", "browser tab gone; stopping its ptys");
       pool.stopAll();
     });
@@ -1368,6 +1372,8 @@ async function main() {
   }
 
   const shutdown = () => {
+    for (const pool of pools) pool.stopAll();
+    pools.clear();
     for (const ws of clients) ws.terminate();
     daemon?.close();
     server.close();
