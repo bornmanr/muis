@@ -110,20 +110,58 @@ pub struct AgentSessionRequest {
     pub session: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+    /// `opencode` or `codex`; absent on reports from older clients.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
     /// Originating tab, injected into ptys as `MUIS_TAB_ID`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<String>,
 }
 
 impl AgentSessionRequest {
+    /// Infer the agent from the id shape: opencode uses `ses_`, codex uses a
+    /// UUID. Older clients only ever sent opencode ids.
     pub fn new(session: Option<String>, directory: Option<String>, tab_id: Option<String>) -> Self {
+        let agent = session.as_deref().map(agent_for_id);
         Self {
             kind: AGENT_KIND.to_string(),
             session,
             directory,
+            agent: agent.map(str::to_string),
             tab_id,
         }
     }
+
+    pub fn for_agent(
+        agent: &str,
+        session: Option<String>,
+        directory: Option<String>,
+        tab_id: Option<String>,
+    ) -> Self {
+        Self {
+            kind: AGENT_KIND.to_string(),
+            session,
+            directory,
+            agent: Some(agent.to_string()),
+            tab_id,
+        }
+    }
+}
+
+/// The agent behind an id: `ses_` is opencode, a UUID is codex.
+pub fn agent_for_id(id: &str) -> &'static str {
+    if valid_session_id(id) {
+        "opencode"
+    } else if crate::codex::valid_session_id(id) {
+        "codex"
+    } else {
+        "unknown"
+    }
+}
+
+/// Ids muis will write into a shell for any agent.
+pub fn valid_agent_session_id(id: &str) -> bool {
+    valid_session_id(id) || crate::codex::valid_session_id(id)
 }
 
 /// Ask the terminal to show a URL in its browser pane. The pane is part of
@@ -430,6 +468,23 @@ mod tests {
             decode_client(&serde_json::to_string(&clear).unwrap()),
             Some(ClientRequest::AgentSession(clear))
         );
+    }
+
+    #[test]
+    fn agent_request_infers_codex_from_a_uuid() {
+        let req = AgentSessionRequest::new(
+            Some("01a120a6-e4a2-7440-ac83-f3bbbc58f4fa".into()),
+            Some("C:\\Users\\me\\p".into()),
+            Some("t1".into()),
+        );
+        assert_eq!(req.agent.as_deref(), Some("codex"));
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains("\"agent\":\"codex\""));
+        assert_eq!(decode_client(&json), Some(ClientRequest::AgentSession(req)));
+
+        let opencode = AgentSessionRequest::new(Some("ses_abc".into()), None, None);
+        assert_eq!(opencode.agent.as_deref(), Some("opencode"));
+        assert!(!valid_agent_session_id("not-an-id"));
     }
 
     #[test]

@@ -142,6 +142,11 @@ itself, without a shell, and Windows cannot start a `.cmd` that way. For an
 npm install, run `muis --notify-command` and paste its output into
 `notify`; it prints the current absolute script path.
 
+The hook also carries Codex's `thread-id`, so a tab that ran Codex resumes
+that exact chat with `codex resume <id>` after muis restarts. Tabs that never
+finished a turn fall back to the newest rollout in the same folder. opencode
+tabs keep resuming through the TUI plugin.
+
 ### Rust host
 
 For machines that allow compiled binaries. Per-user Rust, GNU host, no MSVC:
@@ -290,7 +295,8 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
 - Sessions and tabs are restored on the next launch from
   `$XDG_STATE_HOME/muis/sessions.json` (default `~/.local/share/muis`).
   Settings persist in `~/.config/muis/muis.json`. Tabs that were running
-  opencode reopen with the saved session; plain shells start clean because
+  opencode or codex reopen with the saved session (codex resumes the exact
+  `thread-id` from its `notify` hook); plain shells start clean because
   scrollback is not saved.
 - Tabs track `cd` via OSC 7; fish on Veldmuis needs no setup.
 - Idle agent tabs are parked: after `parkAfterMinutes` (default 30, `0`

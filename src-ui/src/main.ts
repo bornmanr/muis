@@ -36,15 +36,22 @@ import { sessionPayload, tailLines, trimTrailingBlank } from "./controlops";
 import { opencodeCommand, tabTitleFor } from "./agentTab";
 import { NotifyRouter, notifyEventFromCli, notifyEventFromCommand, type CliNotify } from "./notify";
 import {
+  agentCommandKind,
+  agentKindOf,
+  codexResume,
+  codexResumeLast,
+  dirsCompatible,
   isInjectedResume,
   tabForReport,
   applyAgentReport,
   isOpencodeTitle,
   opencodeResume,
   opencodeTitleFromLabel,
+  resolveCodexSession,
   resolveRestoreSession,
   restoreQueue,
   shouldClearAgentOnCommandEnd,
+  validSessionIdFor,
   type AgentSessionInfo,
   type RestoreEntry,
 } from "./agentSessions";
@@ -246,6 +253,7 @@ interface CliAgentSession {
   kind?: string;
   session?: string | null;
   directory?: string | null;
+  agent?: string | null;
   tab_id?: string | null;
 }
 
@@ -273,6 +281,12 @@ const agentLaunched = new Set<string>();
 const restoreCommands = new Map<string, string>();
 /** opencode's session list is per directory; fetch once per launch. */
 const opencodeSessionsCache = new Map<string, Promise<AgentSessionInfo[]>>();
+/** Codex lists rollouts globally; fetch once per launch too. */
+let codexSessionsCache: Promise<AgentSessionInfo[]> | null = null;
+/** Codex session ids already assigned to a restored tab. */
+const claimedCodexSessions = new Set<string>();
+/** Directories whose id-less codex tab already used `resume --last`. */
+const codexLastDirs = new Set<string>();
 let saveTimer: number | undefined;
 let lastSaved = "";
 /** Tabs whose pty was parked: the tab stays, the process is gone. */
@@ -993,6 +1007,22 @@ function observeOsc(sessionId: string, tab: Tab, data: Uint8Array): void {
       const cmd = ev.cmd || st.input.trim() || currentInputLine(tabNow.id);
       commandTracker.onCmdStart(tabNow.id, cmd);
       reportDebugStage("cmd-start", { tab: tabNow.id, cmd });
+      // A command that launches an agent owns the tab. Switching agents (or
+      // starting codex in an old opencode tab) drops the previous session id;
+      // the resume line keeps the id it is resuming.
+      const startedAgent = agentCommandKind(cmd);
+      if (startedAgent) {
+        const keep = validSessionIdFor(startedAgent, tabNow.agentSession);
+        if (tabNow.agentKind !== startedAgent || (tabNow.agentSession && !keep)) {
+          tabNow.agentKind = startedAgent;
+          if (!keep) {
+            delete tabNow.agentSession;
+            delete tabNow.agentSessionDir;
+            delete tabNow.agentTitle;
+          }
+          changed = true;
+        }
+      }
       // A new command owns no old progress.
       if (tabProgress.delete(tabNow.id)) {
         pushTaskbarProgress(null);
@@ -3354,7 +3384,10 @@ function applyNotification(tab: Tab, ev: NotifyEvent): boolean {
 /** A `muis-agent session` report forwarded by the shell. */
 function handleAgentSession(req: CliAgentSession): void {
   if (!req?.tab_id) return;
-  if (applyAgentReport(store.workspaces, req.tab_id, req.session, req.directory) !== "ignored") {
+  if (
+    applyAgentReport(store.workspaces, req.tab_id, req.session, req.directory, req.agent) !==
+    "ignored"
+  ) {
     scheduleSave();
   }
 }
@@ -3709,7 +3742,56 @@ function opencodeSessions(cwd: string): Promise<AgentSessionInfo[]> {
   return pending;
 }
 
-/** Relaunch opencode in one restored tab, exactly once. */
+/** Codex rollouts, newest first, fetched at most once a launch. */
+function codexSessions(): Promise<AgentSessionInfo[]> {
+  if (!BACKEND) return Promise.resolve([]);
+  if (!codexSessionsCache) {
+    codexSessionsCache = shellCall<AgentSessionInfo[]>("codex_sessions").catch(() => []);
+  }
+  return codexSessionsCache;
+}
+
+/** The resume line for a restored tab, or null when nothing can resume. */
+async function restoreCommandFor(tab: Tab): Promise<string | null> {
+  const kind = agentKindOf(tab);
+  if (kind === "codex") {
+    const sessions = await codexSessions();
+    const id = resolveCodexSession(tab, sessions, claimedCodexSessions);
+    if (id && validSessionIdFor("codex", id)) {
+      claimedCodexSessions.add(id);
+      tab.agentSession = id;
+      tab.agentKind = "codex";
+      const known = sessions.find((s) => s.id === id);
+      if (known?.directory) tab.agentSessionDir = known.directory;
+      scheduleSave();
+      return codexResume(id);
+    }
+    // No rollout matched. `--last` is still better than a bare shell when
+    // the host could not list sessions at all, but only one tab per
+    // directory may claim it or siblings would collide.
+    const listed = sessions.some((s) => dirsCompatible(s.directory, tab.cwd));
+    if (!listed && !codexLastDirs.has(tab.cwd)) {
+      codexLastDirs.add(tab.cwd);
+      reportDebugStage("codex-resume-last", { cwd: tab.cwd });
+      return codexResumeLast();
+    }
+    return null;
+  }
+  if (kind !== "opencode" && kind !== null) return null;
+
+  const sessions = await opencodeSessions(tab.cwd);
+  const id = resolveRestoreSession(tab, sessions);
+  if (!id || !validSessionIdFor("opencode", id)) return null; // deleted/unknown session
+  // Keep the resolved id so a title match becomes an exact id next launch.
+  tab.agentSession = id;
+  tab.agentKind = "opencode";
+  const known = sessions.find((s) => s.id === id);
+  if (known?.directory) tab.agentSessionDir = known.directory;
+  scheduleSave();
+  return opencodeResume(id);
+}
+
+/** Relaunch one agent in its restored tab, exactly once. */
 async function restoreAgentTab(entry: RestoreEntry): Promise<void> {
   if (!BACKEND || testModeActive || agentLaunched.has(entry.tabId)) return;
   agentLaunched.add(entry.tabId);
@@ -3718,20 +3800,13 @@ async function restoreAgentTab(entry: RestoreEntry): Promise<void> {
   if (!ws || !tab) return;
 
   ensureView(ws.id, tab);
-  const sessions = await opencodeSessions(tab.cwd);
-  const id = resolveRestoreSession(tab, sessions);
-  if (!id || !/^ses_[A-Za-z0-9]+$/.test(id)) return; // deleted/unknown session
-  // Keep the resolved id so a title match becomes an exact id next launch.
-  tab.agentSession = id;
-  const known = sessions.find((s) => s.id === id);
-  if (known?.directory) tab.agentSessionDir = known.directory;
-  scheduleSave();
+  const resume = await restoreCommandFor(tab);
+  if (!resume) return;
 
   // Wait for the shell prompt before typing into the pty.
   await waitForTabOutput(tab.id, 1500);
   await delay(150);
   if (!views.has(tab.id)) return;
-  const resume = opencodeResume(id);
   restoreCommands.set(tab.id, resume);
   await client.write(ws.id, tab.id, enc.encode(`${resume}\n`)).catch(() => {});
   // A resumed session is sitting at its prompt waiting for the user, exactly
