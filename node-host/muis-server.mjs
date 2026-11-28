@@ -251,6 +251,7 @@ async function opencodeSessions(cwd) {
           id: String(entry.id ?? ""),
           title: String(entry.title ?? ""),
           directory: String(entry.directory ?? ""),
+          projectId: String(entry.projectId ?? ""),
         }))
       : [];
   } catch {

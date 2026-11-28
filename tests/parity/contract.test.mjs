@@ -112,9 +112,10 @@ for (const { kind, skip } of HOSTS) {
     it("parses the opencode session list the same way", async () => {
       const sessions = JSON.parse((await host.rpc("opencode_sessions", { cwd: os.tmpdir() })).text);
       assert.equal(sessions.length, 1);
-      assert.deepEqual(Object.keys(sessions[0]).sort(), ["directory", "id", "title"]);
+      assert.deepEqual(Object.keys(sessions[0]).sort(), ["directory", "id", "projectId", "title"]);
       assert.equal(sessions[0].id, "ses_parity");
       assert.equal(sessions[0].title, "Parity");
+      assert.equal(sessions[0].projectId, "proj_parity");
     });
 
     it("installs the same opencode plugin files", async () => {
