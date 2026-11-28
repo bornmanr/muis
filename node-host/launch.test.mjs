@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { needsBuild, newestMtime } from "./launch.mjs";
+import { isMainModule, needsBuild, newestMtime } from "./launch.mjs";
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "muis-launch-"));
@@ -54,4 +54,10 @@ test("newestMtime walks nested files and tolerates missing paths", () => {
   assert.equal(newestMtime(dir), 4_000_000);
   assert.equal(newestMtime(path.join(dir, "nope")), 0);
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("the entry guard accepts the real path and rejects a different script", () => {
+  assert.equal(isMainModule("/repo/node-host/launch.mjs", "/repo/node-host/launch.mjs"), true);
+  assert.equal(isMainModule("/repo/node-host/launch.mjs", "/repo/node-host/other.mjs"), false);
+  assert.equal(isMainModule(undefined, "/repo/node-host/launch.mjs"), false);
 });

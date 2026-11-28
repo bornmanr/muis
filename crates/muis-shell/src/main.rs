@@ -455,6 +455,24 @@ fn list_opencode_sessions(cwd: &str) -> Vec<AgentSession> {
     parse_agent_sessions(&reader.join().unwrap_or_default()).unwrap_or_default()
 }
 
+/// List codex rollouts for resuming a tab that never reported a thread id.
+/// Newest first; bounded by the same cap the browser host uses.
+#[tauri::command]
+async fn codex_sessions() -> Vec<AgentSession> {
+    tauri::async_runtime::spawn_blocking(|| {
+        muis_core::codex::list_sessions(400)
+            .into_iter()
+            .map(|s| AgentSession {
+                id: s.id,
+                title: String::new(),
+                directory: s.directory,
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 /// Directory opencode loads global plugins from.
 fn opencode_plugins_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -788,6 +806,7 @@ fn main() {
             git_branch,
             install_opencode_plugin,
             opencode_sessions,
+            codex_sessions,
             list_subdirs,
             open_url,
             search_history,

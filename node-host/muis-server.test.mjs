@@ -56,6 +56,19 @@ before(async () => {
   );
   fs.writeFileSync(path.join(dist, "assets", "app.js"), "console.log(1)");
 
+  const rollout = path.join(home, "codex", "sessions", "2026", "01", "01");
+  fs.mkdirSync(rollout, { recursive: true });
+  fs.writeFileSync(
+    path.join(rollout, "rollout-2026-01-01T00-00-00-01a120a6-e4a2-7440-ac83-f3bbbc58f4fa.jsonl"),
+    `${JSON.stringify({
+      type: "session_meta",
+      payload: {
+        id: "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa",
+        cwd: "/home/user/project",
+      },
+    })}\n`,
+  );
+
   child = spawn(
     process.execPath,
     [path.join(HERE, "muis-server.mjs"), "--no-open", "--testmode", "--port", "0", "--root", dist],
@@ -64,6 +77,7 @@ before(async () => {
         ...process.env,
         MUIS_HOME: home,
         MUIS_SOCKET_NAME: SOCKET_NAME,
+        CODEX_HOME: path.join(home, "codex"),
       },
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -115,6 +129,15 @@ test("answers commands and refuses a wrong token", async () => {
 test("rejects an unknown command", async () => {
   const { status } = await http("POST", `/rpc/nope?t=${token}`, "{}");
   assert.equal(status, 500);
+});
+
+test("lists codex rollouts for resume", async () => {
+  const { status, body } = await http("POST", `/rpc/codex_sessions?t=${token}`, "{}");
+  assert.equal(status, 200);
+  const sessions = JSON.parse(body);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].id, "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa");
+  assert.equal(sessions[0].directory, "/home/user/project");
 });
 
 test("test mode persists nothing", async () => {
@@ -316,6 +339,7 @@ test("the notify CLI reaches the open tab", { skip: !UNIX }, async () => {
   }
   assert.ok(fs.existsSync(pipe), `notify socket: ${pipe}`);
 
+  const thread = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
   const exitCode = await new Promise((resolve) => {
     const cli = spawn(
       process.execPath,
@@ -329,7 +353,11 @@ test("the notify CLI reaches the open tab", { skip: !UNIX }, async () => {
         "--socket",
         name,
         // Codex appends its event payload as a positional argument.
-        JSON.stringify({ type: "agent-turn-complete" }),
+        JSON.stringify({
+          type: "agent-turn-complete",
+          "thread-id": thread,
+          cwd: home,
+        }),
       ],
       { stdio: "ignore" },
     );
@@ -337,12 +365,23 @@ test("the notify CLI reaches the open tab", { skip: !UNIX }, async () => {
   });
   assert.equal(exitCode, 0);
 
-  for (let i = 0; i < 100 && !received.some((frame) => frame.event === "muis-notify"); i++) {
+  const wants = ["muis-notify", "muis-agent-session"];
+  for (
+    let i = 0;
+    i < 100 && !wants.every((event) => received.some((frame) => frame.event === event));
+    i++
+  ) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const notify = received.find((frame) => frame.event === "muis-notify");
   assert.ok(notify, `no notification frame: ${JSON.stringify(received)}`);
   assert.equal(notify.payload.body, "done");
   assert.equal(notify.payload.title, "Build");
+
+  const agent = received.find((frame) => frame.event === "muis-agent-session");
+  assert.ok(agent, `no agent-session frame: ${JSON.stringify(received)}`);
+  assert.equal(agent.payload.agent, "codex");
+  assert.equal(agent.payload.session, thread);
+  assert.equal(agent.payload.directory, home);
   socket.close();
 });

@@ -4,12 +4,12 @@ muis is the terminal emulator for Veldmuis: Rust backend, xterm.js
 frontend, Tauri native window. It ships as the Veldmuis Arch system package
 (the default).
 
-The only packaged artifact is the Veldmuis Linux tarball. Windows has no
-installer and no packaged binary: it runs from source in browser mode, either
-on Node (`npm start`, no build step) or, where policy allows compiled
-binaries, via the Rust host (`muis-server`). Flatpak, AppImage, and AUR builds
-were removed to keep the pipeline focused; see `docs/deferred.md` before
-restoring any of them.
+The packaged artifacts are the Veldmuis Linux tarball and the `muis-cli` npm
+package. Windows has no installer and no packaged binary: it runs in browser
+mode from the npm package (no checkout, no build step) or from source, either
+on Node (`npm start`) or, where policy allows compiled binaries, via the Rust
+host (`muis-server`). Flatpak, AppImage, and AUR builds were removed to keep
+the pipeline focused; see `docs/deferred.md` before restoring any of them.
 
 Chrome follows `../wezterm-web/index.html` (Breeze titlebar, sessions
 sidebar, tabbar, statusbar). `design/mock.html` is superseded. VT
@@ -99,7 +99,26 @@ Start with the Node host on a managed machine: the only executable it starts is
 `node.exe`, which is installed and allowed, while a Rust build has to *start*
 the binaries it just produced.
 
-### Node host
+### npm package
+
+The npm package carries the built frontend and the opencode plugin, so there
+is nothing to clone or build:
+
+```powershell
+npm install -g muis-cli
+muis
+```
+
+This is the most stable managed-machine path: a stable `muis` command, no
+`muis.cmd`, no per-checkout `node_modules`, and no frontend build on launch.
+State, config, and logs stay in `%APPDATA%\muis` and `%LOCALAPPDATA%\muis`, so
+the npm package and a source checkout share the same sessions.
+
+npm 12 blocks dependency install scripts by default. Windows and macOS are
+unaffected because `node-pty` ships prebuilds; on Linux install with
+`npm install -g --allow-scripts=node-pty muis-cli`.
+
+### Node host from source
 
 ```powershell
 git clone https://github.com/bornmanr/muis
@@ -128,7 +147,14 @@ notify = ["node", "C:\\Repos\\muis\\node-host\\muis-server.mjs", "--muis-notify"
 ```
 
 Use `node` plus the script path, not `muis-notify.cmd`: Codex starts the hook
-itself, without a shell, and Windows cannot start a `.cmd` that way.
+itself, without a shell, and Windows cannot start a `.cmd` that way. For an
+npm install, run `muis --notify-command` and paste its output into
+`notify`; it prints the current absolute script path.
+
+The hook also carries Codex's `thread-id`, so a tab that ran Codex resumes
+that exact chat with `codex resume <id>` after muis restarts. Tabs that never
+finished a turn fall back to the newest rollout in the same folder. opencode
+tabs keep resuming through the TUI plugin.
 
 ### Rust host
 
@@ -281,7 +307,8 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
 - Sessions and tabs are restored on the next launch from
   `$XDG_STATE_HOME/muis/sessions.json` (default `~/.local/share/muis`).
   Settings persist in `~/.config/muis/muis.json`. Tabs that were running
-  opencode reopen with the saved session; plain shells start clean because
+  opencode or codex reopen with the saved session (codex resumes the exact
+  `thread-id` from its `notify` hook); plain shells start clean because
   scrollback is not saved.
 - Tabs track `cd` via OSC 7; fish on Veldmuis needs no setup.
 - Idle agent tabs are parked: after `parkAfterMinutes` (default 30, `0`

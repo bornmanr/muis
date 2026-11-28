@@ -162,6 +162,22 @@ pub async fn dispatch(ctx: Ctx, method: &str, args: &Value) -> Result<Value, Str
             Ok(serde_json::to_value(sessions).map_err(|e| e.to_string())?)
         }
 
+        "codex_sessions" => {
+            let sessions = tokio::task::spawn_blocking(|| {
+                muis_core::codex::list_sessions(400)
+                    .into_iter()
+                    .map(|s| opencode::AgentSession {
+                        id: s.id,
+                        title: String::new(),
+                        directory: s.directory,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+            Ok(serde_json::to_value(sessions).map_err(|e| e.to_string())?)
+        }
+
         "install_opencode_plugin" => {
             let path = tokio::task::spawn_blocking(opencode::install_plugin)
                 .await

@@ -12,7 +12,7 @@
 //! environment variables, which muis injects into every pty, so a plain
 //! `muis-notify --body "done"` from a shell inside muis just works.
 
-use muis_core::notify::{self, ActivityRequest, NotifyRequest};
+use muis_core::notify::{self, ActivityRequest, AgentSessionRequest, NotifyRequest};
 
 const USAGE: &str = "\
 usage: muis-notify --body TEXT [--title TEXT] [--tab ID] [--session ID]
@@ -35,6 +35,29 @@ struct Cli {
     socket: Option<String>,
     session: Option<String>,
     running: bool,
+    payload: Option<String>,
+}
+
+/// Codex appends one JSON object as the final positional argument.
+fn codex_turn(payload: &str) -> Option<AgentSessionRequest> {
+    let value: serde_json::Value = serde_json::from_str(payload).ok()?;
+    if value.get("type").and_then(|v| v.as_str()) != Some("agent-turn-complete") {
+        return None;
+    }
+    let id = value.get("thread-id").and_then(|v| v.as_str())?;
+    if !muis_core::codex::valid_session_id(id) {
+        return None;
+    }
+    let directory = value
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(str::to_string);
+    Some(AgentSessionRequest::for_agent(
+        "codex",
+        Some(id.to_string()),
+        directory,
+        None,
+    ))
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
@@ -61,10 +84,14 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
             other if other.starts_with('-') => {
                 return Err(format!("unknown argument: {other}"));
             }
-            // Codex appends its event JSON as a positional argument; ignore
-            // positionals so `notify = ["muis-notify", "--body", "done"]`
-            // works as written. Unknown flags still error.
-            _ => {}
+            // Codex appends its event JSON as a positional argument; keep it
+            // so the same hook can also report the exact session id, and
+            // ignore any other positionals.
+            other => {
+                if other.starts_with('{') {
+                    cli.payload = Some(other.to_string());
+                }
+            }
         }
     }
     Ok(cli)
@@ -102,6 +129,7 @@ pub fn run_with(args: impl IntoIterator<Item = String>) -> i32 {
         .or_else(|| std::env::var("MUIS_SOCKET").ok())
         .unwrap_or_else(notify::socket_name);
     let tab_id = cli.tab_id.or_else(|| std::env::var("MUIS_TAB_ID").ok());
+    let codex = cli.payload.as_deref().and_then(codex_turn);
 
     let sent = if cli.running {
         notify::send_activity(&socket, &ActivityRequest::running(tab_id, cli.session))
@@ -109,11 +137,20 @@ pub fn run_with(args: impl IntoIterator<Item = String>) -> i32 {
         let req = NotifyRequest {
             title: cli.title,
             body: cli.body.unwrap_or_default(),
-            tab_id,
+            tab_id: tab_id.clone(),
             urgency: cli.urgency,
             session: cli.session,
         };
-        notify::send(&socket, &req)
+        let sent = notify::send(&socket, &req);
+        // The same Codex hook that raised the toast also names the exact
+        // thread, so the tab can resume it after a restart.
+        if sent.is_ok() {
+            if let Some(mut turn) = codex {
+                turn.tab_id = tab_id;
+                let _ = notify::send_agent(&socket, &turn);
+            }
+        }
+        sent
     };
 
     match sent {
@@ -161,6 +198,7 @@ mod tests {
                 socket: Some("s".into()),
                 session: None,
                 running: false,
+                payload: None,
             }
         );
     }
@@ -195,15 +233,33 @@ mod tests {
     }
 
     #[test]
-    fn ignores_positional_payload_but_rejects_unknown_flags() {
+    fn keeps_the_codex_payload_but_rejects_unknown_flags() {
         // Codex passes its event JSON as a positional argument.
         let cli = parse_args(args(&[
             "--body",
             "done",
-            r#"{"type":"agent-turn-complete"}"#,
+            r#"{"type":"agent-turn-complete","thread-id":"01a120a6-e4a2-7440-ac83-f3bbbc58f4fa"}"#,
         ]))
         .unwrap();
         assert_eq!(cli.body.as_deref(), Some("done"));
+        assert!(cli.payload.is_some());
         assert!(parse_args(args(&["--nope"])).is_err());
+    }
+
+    #[test]
+    fn codex_turn_reports_only_a_valid_thread_id() {
+        let payload = r#"{"type":"agent-turn-complete","thread-id":"01a120a6-e4a2-7440-ac83-f3bbbc58f4fa","cwd":"/home/me/p"}"#;
+        let req = codex_turn(payload).unwrap();
+        assert_eq!(req.agent.as_deref(), Some("codex"));
+        assert_eq!(
+            req.session.as_deref(),
+            Some("01a120a6-e4a2-7440-ac83-f3bbbc58f4fa")
+        );
+        assert_eq!(req.directory.as_deref(), Some("/home/me/p"));
+        assert!(codex_turn(r#"{"type":"agent-turn-complete","thread-id":"nope"}"#).is_none());
+        assert!(codex_turn(
+            r#"{"type":"other","thread-id":"01a120a6-e4a2-7440-ac83-f3bbbc58f4fa"}"#
+        )
+        .is_none());
     }
 }

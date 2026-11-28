@@ -2234,6 +2234,7 @@ name = "muis-notify"
 version = "0.1.0"
 dependencies = [
  "muis-core",
+ "serde_json",
 ]
 
 [[package]]
