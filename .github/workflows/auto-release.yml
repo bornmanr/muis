@@ -75,8 +75,27 @@ jobs:
         run: |
           set -euo pipefail
           branch="chore/release-v${NEXT}"
-          if git ls-remote --exit-code --heads origin "${branch}" >/dev/null 2>&1; then
+          open_pr="$(gh pr list --head "${branch}" --state open --json number --jq 'length')"
+          if [[ "${open_pr}" -gt 0 ]]; then
             echo "A release pull request for v${NEXT} is already open; leaving it alone."
+            exit 0
+          fi
+
+          if git ls-remote --exit-code --heads origin "${branch}" >/dev/null 2>&1; then
+            # A previous run may have pushed the branch and then failed before
+            # opening the PR (for example, Actions PR creation was disabled).
+            # Reuse that branch instead of skipping the release forever.
+            git fetch origin "${branch}"
+            actual="$(git show "origin/${branch}:crates/muis-shell/tauri.conf.json" \
+              | python3 -c "import json,sys;print(json.load(sys.stdin)['version'])")"
+            if [[ "${actual}" != "${NEXT}" ]]; then
+              echo "Branch ${branch} exists for v${actual}, not v${NEXT}; leaving it alone."
+              exit 0
+            fi
+            echo "Branch ${branch} exists without a PR; opening it."
+            gh pr create --base main --head "${branch}" \
+              --title "chore: release v${NEXT}" \
+              --body "Automated version bump: ${LATEST} -> v${NEXT}. Merging this is the release trigger: once main CI is green, tag-release runs the release workflow for v${NEXT}, which builds, signs and publishes the Linux tarball. Veldmuis's release watch then proposes its own pin bump."
             exit 0
           fi
 

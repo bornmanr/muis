@@ -2222,6 +2222,7 @@ dependencies = [
 name = "muis-daemon"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "log",
  "muis-core",
  "serde",
@@ -2261,6 +2262,7 @@ name = "muis-shell"
 version = "0.1.0"
 dependencies = [
  "log",
+ "muis-agent",
  "muis-core",
  "muis-daemon",
  "notify-rust",

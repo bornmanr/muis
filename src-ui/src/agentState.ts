@@ -42,13 +42,26 @@ export const WORKING_TTL_MS = 90_000;
 
 export class AgentStateTracker {
   private reports = new Map<string, AgentReport>();
+  private turns = new Map<string, number>();
 
   report(tabId: string, report: AgentReport): void {
+    const previous = this.reports.get(tabId);
+    // A new `working` after anything else is one turn starting. Reports are
+    // state changes, not per-token events, so this is a cheap approximation
+    // that survives a restart only as well as the tab metadata does.
+    if (report.state === "working" && previous?.state !== "working") {
+      this.turns.set(tabId, (this.turns.get(tabId) ?? 0) + 1);
+    }
     this.reports.set(tabId, report);
   }
 
   get(tabId: string): AgentReport | undefined {
     return this.reports.get(tabId);
+  }
+
+  /** Number of completed/working transitions seen for this tab. */
+  turnsOf(tabId: string): number {
+    return this.turns.get(tabId) ?? 0;
   }
 
   /** Effective state at `now`, with a stale `working` demoted to `idle`. */
@@ -81,6 +94,7 @@ export class AgentStateTracker {
 
   forget(tabId: string): void {
     this.reports.delete(tabId);
+    this.turns.delete(tabId);
   }
 
   /**

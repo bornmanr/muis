@@ -155,6 +155,20 @@ export function registerThemePacks(packs: Record<string, ThemeSpec>): void {
   }
 }
 
+/** The built-ins, snapshotted before any pack can override a name. */
+const BUILTIN_THEMES: Record<string, ThemeSpec> = { ...THEMES };
+
+/**
+ * Drop every loaded pack and restore the built-ins. Live reload needs this:
+ * merge-only registration leaves a deleted pack selectable forever.
+ */
+export function resetThemePacks(): void {
+  for (const name of Object.keys(THEMES)) {
+    if (!(name in BUILTIN_THEMES)) delete THEMES[name];
+  }
+  Object.assign(THEMES, BUILTIN_THEMES);
+}
+
 export function themeNames(): string[] {
   return Object.keys(THEMES);
 }
