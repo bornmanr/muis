@@ -1,9 +1,11 @@
 # muis vs. the agent-tool field: parity review and decision deck
 
-Status: **review closed** (2026-11-23). 24 yes, 8 no, 4 defer. Nothing built.
+Status: **review closed** (2026-11-23). 24 yes, 8 no, 4 defer.
+Implementation: the accepted items landed in the 2026-11 parity pass (PRs
+#150–#177 plus the follow-up gaps PR); the remaining deliberate gaps are
+listed in `ROADMAP.md` → "After this pass".
 Scope: muis feature inventory, competitive parity against the agent terminal /
 agent console field, and a numbered decision deck to accept, reject or defer.
-**Nothing here is approved for build.**
 
 How to read: §2 is what muis is today. §3–§5 are the comparison and the
 resulting gap/opportunity list. §6 is the only part that needs a decision —

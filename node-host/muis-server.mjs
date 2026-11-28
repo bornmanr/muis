@@ -39,6 +39,7 @@ function parseArgs(argv) {
     open: true,
     testmode: false,
     root: path.resolve(HERE, "..", "src-ui", "dist"),
+    daemon: "auto",
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -46,14 +47,19 @@ function parseArgs(argv) {
     else if (arg === "--no-open") options.open = false;
     else if (arg === "--testmode") options.testmode = true;
     else if (arg === "--root") options.root = path.resolve(argv[++i]);
+    else if (arg === "--daemon") options.daemon = path.resolve(argv[++i]);
+    else if (arg === "--no-daemon") options.daemon = "off";
     else if (arg === "-h" || arg === "--help") {
       console.log(
         `${USE}\n\n` +
-          "usage: node muis-server.mjs [--port N] [--no-open] [--testmode] [--root DIR]\n\n" +
+          "usage: node muis-server.mjs [--port N] [--no-open] [--testmode] [--root DIR]\n" +
+          "                            [--daemon PATH | --no-daemon]\n\n" +
           "  --port N    listen port (default: the OS picks one)\n" +
           "  --no-open   do not launch a browser\n" +
           "  --testmode  fresh sessions, nothing persisted, separate notify pipe\n" +
-          "  --root DIR  frontend bundle directory (default: src-ui/dist)\n",
+          "  --root DIR  frontend bundle directory (default: src-ui/dist)\n" +
+          "  --daemon P  attach to the muis-daemon at socket P\n" +
+          "  --no-daemon keep one pool per browser tab (pre-daemon behaviour)\n",
       );
       process.exit(0);
     } else {
@@ -770,6 +776,98 @@ function createPool(send, socketName, extraEnv = {}) {
   };
 }
 
+/* --------------------------- daemon attach --------------------------- */
+
+/** Same default socket as `muis_daemon::default_socket()`. */
+function daemonSocketPath(options) {
+  if (options.daemon && options.daemon !== "auto" && options.daemon !== "off") {
+    return options.daemon;
+  }
+  if (process.env.MUIS_DAEMON_SOCKET) return process.env.MUIS_DAEMON_SOCKET;
+  const base = process.env.XDG_RUNTIME_DIR || path.join(os.tmpdir(), `muis-${process.env.USER ?? "default"}`);
+  return path.join(base, "muis", "daemon.sock");
+}
+
+/**
+ * One shared daemon connection for every browser tab, like the native shell.
+ * Returns null when the daemon is not listening, so the caller falls back to
+ * the per-tab pool.
+ */
+function connectDaemon(socketPath, onFrame) {
+  return new Promise((resolve) => {
+    let settled = false;
+    let buffer = "";
+    let pending = null;
+    const socket = createConnection(socketPath);
+
+    const finish = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+
+    socket.on("connect", () => {
+      socket.write(JSON.stringify({ type: "hello", role: "client" }) + "\n");
+      finish({
+        request(message) {
+          pending = ["spawn", "send", "stop"].includes(message.type) ? message.session : null;
+          socket.write(JSON.stringify(message) + "\n");
+        },
+        close() {
+          socket.destroy();
+        },
+      });
+    });
+    socket.on("error", () => finish(null));
+    socket.on("close", () => finish(null));
+    socket.on("data", (chunk) => {
+      buffer += chunk;
+      let cut;
+      while ((cut = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 1);
+        if (!line.trim()) continue;
+        let reply;
+        try {
+          reply = JSON.parse(line);
+        } catch {
+          continue;
+        }
+        if (reply.type === "event") {
+          onFrame({ session_id: reply.session_id, frame: reply.frame });
+        } else if (reply.type === "error" && pending) {
+          onFrame({
+            session_id: pending,
+            frame: { type: "error", pty_id: "", message: reply.message },
+          });
+          pending = null;
+        }
+      }
+    });
+  });
+}
+
+/** One browser tab's half of the shared daemon connection. */
+function daemonFrame(daemon, subscribed, text, readOnly) {
+  let message;
+  try {
+    message = JSON.parse(text);
+  } catch {
+    return;
+  }
+  if (message.op === "spawn") {
+    subscribed.add(message.session_id);
+    daemon.request({ type: "spawn", session: message.session_id });
+  } else if (message.op === "send") {
+    if (readOnly) return;
+    daemon.request({ type: "send", session: message.session_id, line: message.line });
+  } else if (message.op === "stop") {
+    if (readOnly) return;
+    subscribed.delete(message.session_id);
+    daemon.request({ type: "stop", session: message.session_id });
+  }
+}
+
 /* --------------------------- CLI helper modes --------------------------- */
 
 const DEFAULT_SOCKET = () => `muis-notify-${process.env.USER ?? process.env.USERNAME ?? "default"}`;
@@ -879,6 +977,7 @@ const MIME = {
   jpeg: "image/jpeg",
   gif: "image/gif",
   webp: "image/webp",
+  webmanifest: "application/manifest+json",
   ico: "image/x-icon",
   woff: "font/woff",
   woff2: "font/woff2",
@@ -932,6 +1031,22 @@ async function main() {
 
   const state = { testmode: options.testmode };
   const clients = new Set();
+
+  // In daemon mode every browser tab shares one worker pool, so closing a
+  // tab only detaches. Without a daemon (Windows, or none running) the old
+  // per-tab pool stays authoritative.
+  const daemonSubs = new Map();
+  let daemon = null;
+  if (!IS_WIN && !options.testmode && options.daemon !== "off") {
+    daemon = await connectDaemon(daemonSocketPath(options), (event) => {
+      for (const [ws, subscribed] of daemonSubs) {
+        if (subscribed.has(event.session_id) && ws.readyState === 1) {
+          ws.send(JSON.stringify(event));
+        }
+      }
+    });
+    log("info", daemon ? "browser tabs attach to muis-daemon" : "muis-daemon unavailable; each tab owns its ptys");
+  }
 
   // A tab must be able to run `muis-notify --body done`, and the opencode
   // plugin needs `MUIS_BIN` to point at something it can spawn. Windows cannot
@@ -1057,15 +1172,42 @@ async function main() {
       socket.destroy();
       return;
     }
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit("connection", ws));
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      ws.muisSpectate = url.searchParams.get("spectate") === "1";
+      wss.emit("connection", ws);
+    });
   });
 
   wss.on("connection", (ws) => {
     clients.add(ws);
+    const readOnly = Boolean(ws.muisSpectate);
+    if (daemon) {
+      const subscribed = new Set();
+      daemonSubs.set(ws, subscribed);
+      ws.on("message", (data) => daemonFrame(daemon, subscribed, String(data), readOnly));
+      ws.on("close", () => {
+        clients.delete(ws);
+        daemonSubs.delete(ws);
+        log("info", "browser tab detached; its ptys stay with muis-daemon");
+      });
+      ws.on("error", () => {});
+      return;
+    }
     const pool = createPool((frame) => {
       if (ws.readyState === 1) ws.send(JSON.stringify(frame));
     }, socketName, ptyEnv);
-    ws.on("message", (data) => pool.frame(String(data)));
+    ws.on("message", (data) => {
+      if (readOnly) {
+        let message;
+        try {
+          message = JSON.parse(String(data));
+        } catch {
+          return;
+        }
+        if (message.op === "send" || message.op === "stop") return;
+      }
+      pool.frame(String(data));
+    });
     ws.on("close", () => {
       clients.delete(ws);
       log("info", "browser tab gone; stopping its ptys");
@@ -1095,6 +1237,7 @@ async function main() {
 
   const shutdown = () => {
     for (const ws of clients) ws.terminate();
+    daemon?.close();
     server.close();
     process.exit(0);
   };

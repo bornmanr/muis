@@ -13,6 +13,7 @@ import {
   sessionColorMap,
   applyTheme,
   registerThemePacks,
+  resetThemePacks,
   themeNames,
   MUIS_THEME,
   type ThemeSpec,
@@ -52,11 +53,22 @@ import { RestorePump } from "./restore";
 import { expandHome, shortPath as shortPathOf } from "./paths";
 import { clockText } from "./clock";
 import { shouldFocusTerminal } from "./focus";
-import { clampPreviewWidth, defaultPreviewWidth, normalizeUrl } from "./browser";
+import {
+  canGoBack,
+  canGoForward,
+  clampPreviewWidth,
+  defaultPreviewWidth,
+  emptyHistory,
+  normalizeUrl,
+  pushUrl,
+  stepUrl,
+  type UrlHistory,
+} from "./browser";
 import muisIcon from "./assets/muis.png";
 import type { UiToWorker, WorkerToUi } from "./ipc";
 import {
   IS_SERVE,
+  SPECTATE,
   WsTransport,
   notifyDesktop,
   onServeEvent,
@@ -330,6 +342,10 @@ subscribe<{ tab_id?: string }>("muis-focus-tab", (e) => {
 
 /** View options; loaded from disk in init, edited in the settings dialog. */
 let cfg: AppConfig = defaultConfig();
+/** Raw config last read or written; live reload compares against it. */
+let lastConfigRaw = "";
+/** Sorted theme-pack names last seen; a change means files were added/removed. */
+let lastThemeSignature = "";
 
 /** Pty liveness for dirty-tab / quit confirmations. */
 const activity = newActivityState();
@@ -420,7 +436,9 @@ appTitle.className = "app-title";
 appTitle.textContent = "muis";
 const testBadge = el("span", "test-badge", "test mode");
 testBadge.style.display = "none";
-tbLeft.append(appIcon, appTitle, testBadge);
+const spectatorBadge = el("span", "test-badge", "read-only");
+spectatorBadge.style.display = SPECTATE ? "" : "none";
+tbLeft.append(appIcon, appTitle, testBadge, spectatorBadge);
 
 const tbRight = document.createElement("div");
 tbRight.className = "tb-right";
@@ -536,6 +554,12 @@ const previewGrip = el("div", "preview-grip");
 previewGrip.title = "Drag to resize, double-click to reset";
 const previewHead = document.createElement("div");
 previewHead.className = "preview-head";
+const previewBack = el("button", "preview-btn", "‹") as HTMLButtonElement;
+previewBack.title = "Back";
+previewBack.disabled = true;
+const previewForward = el("button", "preview-btn", "›") as HTMLButtonElement;
+previewForward.title = "Forward";
+previewForward.disabled = true;
 const previewReload = el("button", "preview-btn", "↻") as HTMLButtonElement;
 previewReload.title = "Reload";
 const previewUrlInput = document.createElement("input");
@@ -546,9 +570,20 @@ previewUrlInput.placeholder = "http://localhost:5173";
 previewUrlInput.setAttribute("aria-label", "Browser URL");
 const previewExternal = el("button", "preview-btn", "↗") as HTMLButtonElement;
 previewExternal.title = "Open in the system browser";
+const previewDevtools = el("button", "preview-btn", "{}") as HTMLButtonElement;
+previewDevtools.title = "Toggle devtools";
+if (!IN_TAURI) previewDevtools.style.display = "none";
 const previewClose = el("button", "preview-btn", "×") as HTMLButtonElement;
 previewClose.title = "Close browser pane (ctrl+shift+b)";
-previewHead.append(previewReload, previewUrlInput, previewExternal, previewClose);
+previewHead.append(
+  previewBack,
+  previewForward,
+  previewReload,
+  previewUrlInput,
+  previewExternal,
+  previewDevtools,
+  previewClose,
+);
 const previewBody = document.createElement("div");
 previewBody.className = "preview-body";
 const previewFrame = document.createElement("iframe");
@@ -924,6 +959,7 @@ function ensureView(sessionId: string, tab: Tab): TabView {
   if (BACKEND) {
     spawnTabPty(sessionId, tab, term);
     term.onData((data) => {
+      if (SPECTATE) return;
       trackInput(tab.id, data);
       void client.write(sessionId, tab.id, enc.encode(data));
     });
@@ -1185,6 +1221,7 @@ function applyWorkspaceTheme(): void {
 function renderAll(): void {
   const ws = store.currentWorkspace();
   applyWorkspaceTheme();
+  syncPreviewToWorkspace(ws);
   // A session with no tabs is a valid state: it shows only the + tab
   // button and no terminal, and is kept until the user closes the session
   // or exits its last process. New sessions open a tab in addSession.
@@ -1665,21 +1702,31 @@ function renameTab(ws: Workspace, tab: Tab): void {
 }
 
 /**
+ * Create a worktree tab and return its id. The caller (palette or a control
+ * request) supplies the name; git decides the rest.
+ */
+async function createWorktreeTab(name: string): Promise<string> {
+  const ws = store.currentWorkspace();
+  const tab = ws?.tabs[ws.active];
+  if (!ws || !tab) throw new Error("no active tab to base the worktree on");
+  const path = await shellCall<string>("worktree_create", { cwd: tab.cwd, name });
+  const id = store.newTab(`Worktree ${ws.tabs.length + 1}`, path);
+  if (!id) throw new Error("could not open a tab in the new worktree");
+  renderAll();
+  focusActiveTerminal();
+  return id;
+}
+
+/**
  * New tab on its own branch: `feature/<slug>` at `../.worktrees/<repo>-<slug>`,
  * the same convention the repository uses by hand. git does the work; the UI
  * only supplies the tab's cwd and the name.
  */
 async function newWorktreeTab(): Promise<void> {
-  const ws = store.currentWorkspace();
-  const tab = ws?.tabs[ws.active];
-  if (!ws || !tab) return;
   const name = window.prompt("Worktree name (becomes feature/<slug>)");
   if (!name) return;
   try {
-    const path = await shellCall<string>("worktree_create", { cwd: tab.cwd, name });
-    store.newTab(`Worktree ${ws.tabs.length + 1}`, path);
-    renderAll();
-    focusActiveTerminal();
+    await createWorktreeTab(name);
   } catch (e) {
     window.alert(`Cannot create worktree: ${String(e)}`);
   }
@@ -1733,6 +1780,54 @@ function tabLabel(tab: Tab): string {
   return tabLabelOf(tab.title, tab.manual, commandTracker.state(tab.id).lastCmd);
 }
 
+/** Per-cwd git/port metadata, fetched on hover and cached briefly. */
+interface TabMeta {
+  branch: string;
+  ports: number[];
+  at: number;
+}
+const tabMetaCache = new Map<string, TabMeta>();
+const TAB_META_TTL_MS = 30_000;
+
+function tabTooltip(
+  tab: Tab,
+  agentState: AgentState | null,
+  agentText: string | null,
+  parked: boolean,
+  dead: boolean,
+): string {
+  if (parked) return "parked — click to resume";
+  const parts: string[] = [];
+  if (agentText) {
+    parts.push(`${agentText} — ${dead ? "exited" : (agentState ?? "unknown")}`);
+  }
+  const meta = tabMetaCache.get(tab.cwd);
+  if (meta) {
+    if (meta.branch) parts.push(`⎇ ${meta.branch}`);
+    if (meta.ports.length) parts.push(`ports ${meta.ports.join(", ")}`);
+  }
+  const turns = agentStates.turnsOf(tab.id);
+  if (turns > 0) parts.push(`${turns} turn${turns === 1 ? "" : "s"}`);
+  if (parts.length === 0) parts.push(tab.cwd);
+  return parts.join("\n");
+}
+
+function loadTabMeta(el: HTMLElement, tab: Tab): void {
+  if (!BACKEND || !tab.cwd) return;
+  const cached = tabMetaCache.get(tab.cwd);
+  if (cached && Date.now() - cached.at < TAB_META_TTL_MS) return;
+  void Promise.all([
+    shellCall<string>("git_branch", { cwd: tab.cwd }).catch(() => ""),
+    shellCall<number[]>("list_ports", { cwd: tab.cwd }).catch(() => [] as number[]),
+  ]).then(([branch, ports]) => {
+    tabMetaCache.set(tab.cwd, { branch: branch || "", ports, at: Date.now() });
+    if (!el.isConnected) return;
+    const state = agentStates.stateOf(tab.id, Date.now());
+    const dead = activity.exited.has(tab.id);
+    el.title = tabTooltip(tab, state, agentLabel(agentStates.get(tab.id)), parkedTabs.has(tab.id), dead);
+  });
+}
+
 function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
   const done = isTabDone(tab.id);
   const d = el("div", "tab" + (selected ? " active" : "") + (done ? " done" : ""));
@@ -1777,10 +1872,8 @@ function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
     d.append(el("span", cls, chip));
   }
   const agentText = agentLabel(agentStates.get(tab.id));
-  if (parked) d.title = "parked — click to resume";
-  else if (agentText) {
-    d.title = dead ? `${agentText} — exited` : `${agentText} — ${agentState ?? "unknown"}`;
-  }
+  d.title = tabTooltip(tab, agentState, agentText, parked, dead);
+  d.addEventListener("mouseenter", () => loadTabMeta(d, tab));
   if (agentState === "blocked") d.classList.add("blocked");
   // OSC 9;4 progress: a thin bar along the bottom edge. `state 2` is an
   // error, and a null percentage is indeterminate (no width, pulsing).
@@ -1914,6 +2007,37 @@ function applyStatusbarVisibility(): void {
   }
 }
 
+/**
+ * Pick up edits to `muis.json` and `themes/*.json` without a restart. The
+ * settings dialog wins while it is open: re-applying the file under the
+ * user's edits would undo them.
+ */
+let pollingConfig = false;
+async function pollExternalConfig(): Promise<void> {
+  if (!BACKEND || pollingConfig) return;
+  pollingConfig = true;
+  try {
+    const packs = await loadThemePacks(false);
+    const signature = [...packs].sort().join("|");
+    if (signature !== lastThemeSignature) {
+      lastThemeSignature = signature;
+      populateThemeOptions();
+      appliedTheme = null;
+      applyWorkspaceTheme();
+    }
+    if (settingsOverlay.style.display !== "none") return;
+    const raw = await shellCall<string>("config_load");
+    if (raw && raw !== lastConfigRaw) {
+      lastConfigRaw = raw;
+      applyConfig(configFromJSON(raw));
+    }
+  } catch {
+    /* a half-written file is retried on the next tick */
+  } finally {
+    pollingConfig = false;
+  }
+}
+
 function tickClock(): void {
   const f = () => {
     const text = clockText(new Date());
@@ -1931,6 +2055,8 @@ function tickClock(): void {
   setInterval(f, 1000);
   // Parking is a slow policy; a 30s sweep is plenty and costs nothing.
   setInterval(sweepParked, 30_000);
+  // Config and theme packs are external files: reload them without a restart.
+  setInterval(() => void pollExternalConfig(), 3000);
 }
 
 /* ---------------- side panel slot ---------------- */
@@ -1967,6 +2093,10 @@ let previewOpen = false;
 let previewUrl = "";
 /** User-chosen pane width in px; 0 means "share of the window". */
 let previewWidth = 0;
+/** URLs entered for this pane; the iframe's own history is cross-origin. */
+let previewHistory: UrlHistory = emptyHistory();
+/** Workspace whose remembered URL the pane currently shows. */
+let previewWsId: string | null = null;
 
 function applyPreviewWidth(): void {
   const width = previewWidth > 0 ? previewWidth : defaultPreviewWidth(window.innerWidth);
@@ -1989,10 +2119,39 @@ function refitActive(): void {
 function renderPreview(): void {
   previewSlot.style.display = previewOpen ? "flex" : "none";
   paneBtn.classList.toggle("on", previewOpen);
+  previewBack.disabled = !canGoBack(previewHistory);
+  previewForward.disabled = !canGoForward(previewHistory);
   const loaded = previewOpen && previewUrl !== "";
   previewEmpty.style.display = loaded ? "none" : "flex";
   const want = loaded ? previewUrl : "about:blank";
   if (previewFrame.getAttribute("src") !== want) previewFrame.src = want;
+}
+
+/** Point the pane at `url` without touching its history. */
+function setPreviewUrl(url: string, remember = true): void {
+  previewUrlInput.classList.remove("bad");
+  previewUrlInput.value = url;
+  previewUrl = url;
+  previewOpen = true;
+  // Remember it for this session so reopening the pane lands where it was.
+  const ws = store.currentWorkspace();
+  if (ws) previewWsId = ws.id;
+  if (remember && ws && ws.url !== url) {
+    ws.url = url;
+    scheduleSave();
+  }
+}
+
+/** Follow the active session's remembered URL when the user switches. */
+function syncPreviewToWorkspace(ws: Workspace | undefined): void {
+  if (!ws || previewWsId === ws.id) return;
+  previewWsId = ws.id;
+  previewHistory = emptyHistory();
+  const url = ws.url ?? "";
+  previewUrl = url;
+  previewUrlInput.value = url;
+  if (url) previewHistory = pushUrl(previewHistory, url);
+  renderPreview();
 }
 
 /** Show `raw` in the pane. Returns false for input that is not http(s). */
@@ -2002,21 +2161,24 @@ function openPreview(raw: string, focus = false): boolean {
     previewUrlInput.classList.add("bad");
     return false;
   }
-  previewUrlInput.classList.remove("bad");
-  previewUrlInput.value = url;
-  previewUrl = url;
-  previewOpen = true;
-  // Remember it for this session so reopening the pane lands where it was.
-  const ws = store.currentWorkspace();
-  if (ws && ws.url !== url) {
-    ws.url = url;
-    scheduleSave();
-  }
+  previewHistory = pushUrl(previewHistory, url);
+  setPreviewUrl(url);
   applyPreviewWidth();
   renderPreview();
   refitActive();
   if (focus) previewUrlInput.focus();
   return true;
+}
+
+/** Step the pane's own URL history; the page's history is out of reach. */
+function navigatePreview(delta: number): void {
+  const step = stepUrl(previewHistory, delta);
+  if (!step.url) return;
+  previewHistory = step.state;
+  setPreviewUrl(step.url);
+  applyPreviewWidth();
+  renderPreview();
+  refitActive();
 }
 
 function closePreview(): void {
@@ -2066,6 +2228,14 @@ function handleOpenUrl(req: CliOpenUrl): void {
   reportDebugStage("preview-opened", { url: previewUrl, tab: req.tab_id ?? null });
 }
 
+previewBack.addEventListener("click", () => navigatePreview(-1));
+previewForward.addEventListener("click", () => navigatePreview(1));
+previewDevtools.addEventListener("click", () => {
+  if (!IN_TAURI) return;
+  void shellCall("toggle_devtools").catch(() => {
+    /* devtools are unavailable in some WebKit builds */
+  });
+});
 previewClose.addEventListener("click", () => {
   closePreview();
   focusActiveTerminal();
@@ -2343,18 +2513,21 @@ populateThemeOptions();
  * Load `~/.config/muis/themes/*.json` on every host; the browser hosts read
  * the same directory through their RPC surface.
  */
-async function loadThemePacks(): Promise<void> {
-  if (!BACKEND) return;
+async function loadThemePacks(repopulate = true): Promise<string[]> {
+  if (!BACKEND) return [];
   try {
     const packs = await shellCall<{ name: string; spec: ThemeSpec }[]>("theme_packs");
-    if (!packs.length) return;
     const map: Record<string, ThemeSpec> = {};
     for (const pack of packs) map[pack.name] = pack.spec;
+    // Reset first: merge-only registration would keep a deleted pack forever.
+    resetThemePacks();
     registerThemePacks(map);
-    populateThemeOptions();
-    reportDebugStage("theme-packs-loaded", packs.map((p) => p.name));
+    if (repopulate) populateThemeOptions();
+    if (packs.length) reportDebugStage("theme-packs-loaded", packs.map((p) => p.name));
+    return packs.map((p) => p.name);
   } catch {
     /* packs are optional */
+    return [];
   }
 }
 const optScrollback = document.createElement("input");
@@ -2451,6 +2624,24 @@ function closeSettings(): void {
   settingsOverlay.style.display = "none";
 }
 
+/** Apply a config object to the live chrome and every open terminal. */
+function applyConfig(next: AppConfig): void {
+  cfg = next;
+  applyTheme(cfg.theme);
+  const nextTheme = xtermTheme(cfg.theme);
+  const px = effectiveFontSize(cfg);
+  for (const [, view] of views) {
+    view.term.options.fontSize = px;
+    view.term.options.theme = nextTheme;
+    view.term.options.scrollback = cfg.scrollback;
+    view.term.options.fontFamily = cfg.fontFamily ?? MUIS_THEME.termFont;
+    view.term.options.cursorStyle = cfg.cursorStyle;
+    view.term.options.cursorBlink = cfg.cursorBlink;
+  }
+  appliedTheme = null; // the theme may have changed
+  renderAll();
+}
+
 async function applySettings(): Promise<void> {
   const size = optFontSize.value.trim();
   cfg = {
@@ -2471,21 +2662,12 @@ async function applySettings(): Promise<void> {
     workspaceThemes: cfg.workspaceThemes,
     parkAfterMinutes: cfg.parkAfterMinutes,
   };
-  if (BACKEND) void shellCall("config_save", { json: JSON.stringify(cfg) }).catch(() => {});
-  applyTheme(cfg.theme);
-  const nextTheme = xtermTheme(cfg.theme);
-  const px = effectiveFontSize(cfg);
-  for (const [, view] of views) {
-    view.term.options.fontSize = px;
-    view.term.options.theme = nextTheme;
-    view.term.options.scrollback = cfg.scrollback;
-    view.term.options.fontFamily = cfg.fontFamily ?? MUIS_THEME.termFont;
-    view.term.options.cursorStyle = cfg.cursorStyle;
-    view.term.options.cursorBlink = cfg.cursorBlink;
+  if (BACKEND) {
+    lastConfigRaw = JSON.stringify(cfg);
+    void shellCall("config_save", { json: lastConfigRaw }).catch(() => {});
   }
-  appliedTheme = null; // settings may have changed the theme
+  applyConfig(cfg);
   closeSettings();
-  renderAll();
 }
 
 settingsSave.addEventListener("click", () => void applySettings());
@@ -2556,6 +2738,13 @@ function openPalette(): void {
   };
   if (ws) {
     add("new-tab", "New terminal tab", () => addShellTab(ws));
+    add("new-agent-tab", "New agent tab…", () => {
+      const task = window.prompt("Task for opencode");
+      if (task?.trim()) void newAgentTab(task.trim());
+    });
+    if (ws.tabs[ws.active]) {
+      add("new-worktree-tab", "New tab in worktree…", () => void newWorktreeTab());
+    }
     if (active) add("close-tab", "Close tab", () => closeTab(ws.id, active.id));
     if (ws.tabs.length > 1) {
       add("next-tab", "Next tab", () => {
@@ -2995,6 +3184,12 @@ async function handleUiRequest(req: {
         const id = await newAgentTab(task);
         if (!id) throw new Error("no session to open the tab in");
         result = { tab: id };
+        break;
+      }
+      case "new-worktree": {
+        const name = String(req.args?.name ?? "").trim();
+        if (!name) throw new Error("new-worktree needs a name");
+        result = { tab: await createWorktreeTab(name) };
         break;
       }
       case "ports": {
@@ -3782,7 +3977,10 @@ async function init(): Promise<void> {
     }
     try {
       const raw = await shellCall<string>("config_load");
-      if (raw) cfg = configFromJSON(raw);
+      if (raw) {
+        cfg = configFromJSON(raw);
+        lastConfigRaw = raw;
+      }
       reportDebugStage("config-loaded", Boolean(raw));
     } catch {
       reportDebugStage("config-load-failed");
@@ -3805,7 +4003,8 @@ async function init(): Promise<void> {
   if (store.workspaces.length === 0 && !resumed) store.ensureDefault("home", home);
   // Packs must land before the configured theme is applied, or a pack name
   // would silently fall back to the default accent.
-  await loadThemePacks();
+  const packs = await loadThemePacks();
+  lastThemeSignature = [...packs].sort().join("|");
   applyTheme(cfg.theme);
   renderAll();
   startRestoredAgents();

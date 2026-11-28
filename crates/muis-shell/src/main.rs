@@ -87,6 +87,20 @@ fn worktree_create(cwd: String, name: String) -> Result<String, String> {
         .map(|path| path.display().to_string())
 }
 
+/// Toggle the WebView inspector. The browser pane is cross-origin, so this
+/// inspects the chrome and terminal, not the framed page; `devtools` is
+/// enabled for release builds in Cargo.toml.
+#[tauri::command]
+fn toggle_devtools(window: tauri::WebviewWindow) -> bool {
+    let open = window.is_devtools_open();
+    if open {
+        window.close_devtools();
+    } else {
+        window.open_devtools();
+    }
+    !open
+}
+
 /// Listening TCP ports whose owner lives in (or below) `cwd`. Read-only
 /// `/proc` scraping, used for the tab tooltip and the control surface.
 #[tauri::command]
@@ -736,6 +750,12 @@ fn shell_integration_cli(mut args: impl Iterator<Item = String>) -> Option<i32> 
 
 fn main() {
     // CLI modes exit before Tauri starts; a normal launch falls through.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // `muis view FILE` is the documented viewer entry point; the same code
+    // backs `muis-agent view`, so keep one implementation.
+    if raw.first().map(String::as_str) == Some("view") {
+        std::process::exit(muis_agent::run_with(raw));
+    }
     if let Some(code) = shell_integration_cli(std::env::args().skip(1)) {
         std::process::exit(code);
     }
@@ -774,6 +794,7 @@ fn main() {
             set_taskbar_progress,
             theme_packs,
             list_ports,
+            toggle_devtools,
             worktree_create,
             view_file,
             notify_clickable,
