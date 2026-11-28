@@ -194,15 +194,21 @@ jobs:
           for artifact in "${artifacts[@]}"; do
             gpgv --keyring packaging/keys/muis-release.gpg "${artifact}.asc" "${artifact}"
           done
-      - name: Create the release
+      - name: Publish the release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.version.outputs.tag }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          gh release create "${TAG}" \
-            dist/*.tar.gz \
-            dist/SHA256SUMS dist/*.asc packaging/keys/muis-release.asc \
-            --target "${GITHUB_SHA}" \
-            --title "muis ${TAG}" --generate-notes
+          assets=(dist/*.tar.gz dist/SHA256SUMS dist/*.asc packaging/keys/muis-release.asc)
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            # A retry (for example after the npm job failed) must repair the
+            # release instead of failing on an existing tag.
+            gh release upload "${TAG}" "${assets[@]}" --clobber
+            echo "Updated the existing ${TAG} release."
+          else
+            gh release create "${TAG}" "${assets[@]}" \
+              --target "${GITHUB_SHA}" \
+              --title "muis ${TAG}" --generate-notes
+          fi
