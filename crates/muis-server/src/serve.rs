@@ -5,7 +5,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::net::SocketAddr;
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
-#[cfg(unix)]
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::{collections::HashSet, sync::Mutex};
@@ -37,6 +36,7 @@ pub struct AppState {
     pub socket: String,
     /// Socket of a running `muis-daemon`, when the browser hosts should share
     /// its workers. `None` keeps the pre-daemon behaviour: a pool per tab.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub daemon: Option<PathBuf>,
 }
 
@@ -470,7 +470,7 @@ async fn handle_frame(
     backend: &WsBackend,
     text: &str,
     read_only: bool,
-    subscribed: &Arc<Mutex<HashSet<String>>>,
+    #[cfg_attr(not(unix), allow(unused_variables))] subscribed: &Arc<Mutex<HashSet<String>>>,
 ) -> Result<(), String> {
     let frame: ClientFrame = serde_json::from_str(text).map_err(|e| e.to_string())?;
     match frame.op.as_str() {
