@@ -170,6 +170,7 @@ pub async fn dispatch(ctx: Ctx, method: &str, args: &Value) -> Result<Value, Str
                         id: s.id,
                         title: String::new(),
                         directory: s.directory,
+                        project_id: String::new(),
                     })
                     .collect::<Vec<_>>()
             })

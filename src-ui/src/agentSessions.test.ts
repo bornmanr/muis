@@ -13,6 +13,7 @@ import {
   opencodeTitleFromLabel,
   pickCodexSession,
   pickSessionByTitle,
+  projectIdForTab,
   resolveCodexSession,
   resolveRestoreSession,
   restoreQueue,
@@ -194,6 +195,56 @@ describe("resolveRestoreSession", () => {
 
   it("does nothing for a plain shell tab", () => {
     expect(resolveRestoreSession(tab(), sessions)).toBeNull();
+  });
+});
+
+describe("worktree sessions", () => {
+  const main = "/home/user/project";
+  const worktree = "/home/user/.worktrees/project-feature";
+  const projectId = "proj_1";
+
+  it("resumes a stored id whose session moved into a worktree", () => {
+    const sessions = [
+      session({ id: "ses_main", projectId }),
+      session({ id: "ses_wt", directory: worktree, projectId }),
+    ];
+    expect(
+      resolveRestoreSession(tab({ agentSession: "ses_wt", agentSessionDir: main }), sessions),
+    ).toBe("ses_wt");
+  });
+
+  it("uses the single project id when every session moved to a worktree", () => {
+    const sessions = [session({ id: "ses_wt", directory: worktree, projectId })];
+    expect(resolveRestoreSession(tab({ agentSession: "ses_wt" }), sessions)).toBe("ses_wt");
+  });
+
+  it("still rejects an id from another project", () => {
+    const sessions = [
+      session({ id: "ses_main", projectId }),
+      session({ id: "ses_foreign", directory: "/other/repo", projectId: "proj_2" }),
+    ];
+    expect(resolveRestoreSession(tab({ agentSession: "ses_foreign" }), sessions)).toBeNull();
+  });
+
+  it("matches a title in a worktree of the same project", () => {
+    const sessions = [session({ id: "ses_wt", directory: worktree, projectId })];
+    expect(pickSessionByTitle(sessions, "OC | Fix the clock", main)).toBe("ses_wt");
+  });
+
+  it("infers the tab project from a directory match, then a single id", () => {
+    expect(
+      projectIdForTab([session({ id: "ses_wt", directory: worktree, projectId })], main),
+    ).toBe(projectId);
+    expect(
+      projectIdForTab(
+        [
+          session({ id: "ses_main", projectId: "proj_1" }),
+          session({ id: "ses_other", directory: "/x", projectId: "proj_2" }),
+        ],
+        main,
+      ),
+    ).toBe("proj_1");
+    expect(projectIdForTab([session({ id: "ses_a" })], main)).toBeNull();
   });
 });
 

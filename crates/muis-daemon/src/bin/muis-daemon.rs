@@ -21,12 +21,12 @@ mod imp {
     use muis_daemon::{default_socket, WorkerEnv, WorkerLaunch, WorkerPool};
     use std::collections::{HashMap, VecDeque};
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::time::{Duration, Instant};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     const USAGE: &str = "usage: muis-daemon [--socket PATH] [--worker PATH] [--idle-seconds N]\n                     [--history-dir PATH] [--history-bytes N]";
 
@@ -105,6 +105,8 @@ mod imp {
         output: Arc<Mutex<HashMap<String, Tail>>>,
         /// Append-only history files, keyed by session.
         history: Arc<Mutex<HashMap<String, muis_daemon::history::HistoryFile>>>,
+        /// Sessions that asked not to write scrollback.
+        history_disabled: Arc<Mutex<std::collections::HashSet<String>>>,
         history_dir: PathBuf,
         history_cap: u64,
     }
@@ -167,6 +169,7 @@ mod imp {
             next_conn: Arc::new(AtomicU64::new(1)),
             output: Arc::new(Mutex::new(HashMap::new())),
             history: Arc::new(Mutex::new(HashMap::new())),
+            history_disabled: Arc::new(Mutex::new(std::collections::HashSet::new())),
             history_dir: args.history_dir.clone(),
             history_cap: args.history_cap,
         };
@@ -181,7 +184,13 @@ mod imp {
                         .or_default()
                         .push(pty_id, &bytes);
                     drop(output);
-                    if sink_shared.history_cap > 0 {
+                    if sink_shared.history_cap > 0
+                        && !sink_shared
+                            .history_disabled
+                            .lock()
+                            .unwrap()
+                            .contains(&event.session_id)
+                    {
                         let mut files = sink_shared.history.lock().unwrap();
                         let entry = files.entry(event.session_id.clone()).or_insert_with(|| {
                             muis_daemon::history::HistoryFile::open(
@@ -231,6 +240,15 @@ mod imp {
 
         for conn in listener.incoming() {
             let Ok(stream) = conn else { continue };
+            let client_uid = peer_uid(&stream);
+            // A socket in the runtime directory is already user-private, but
+            // the kernel check is the hard guarantee: never act on a peer
+            // that is not the user who started this daemon.
+            #[cfg(target_os = "linux")]
+            if client_uid != Some(unsafe { libc::geteuid() }) {
+                eprintln!("muis-daemon: refused a connection from another uid");
+                continue;
+            }
             let conn_id = shared.next_conn.fetch_add(1, Ordering::SeqCst);
             client_count.fetch_add(1, Ordering::SeqCst);
             shared
@@ -243,7 +261,7 @@ mod imp {
             let client_count = Arc::clone(&client_count);
             let last_empty = Arc::clone(&last_empty);
             std::thread::spawn(move || {
-                serve_client(stream, pool, shared.clone(), conn_id);
+                serve_client(stream, pool, shared.clone(), conn_id, client_uid);
                 {
                     // The window went away; drop its slot so requests go to a
                     // live window instead of a dead socket.
@@ -260,7 +278,13 @@ mod imp {
         }
     }
 
-    fn serve_client(stream: UnixStream, pool: Arc<WorkerPool>, shared: Shared, conn_id: u64) {
+    fn serve_client(
+        stream: UnixStream,
+        pool: Arc<WorkerPool>,
+        shared: Shared,
+        conn_id: u64,
+        client_uid: Option<u32>,
+    ) {
         let reader = BufReader::new(stream.try_clone().expect("clone for reading"));
         for line in reader.lines().map_while(Result::ok) {
             if line.trim().is_empty() {
@@ -339,12 +363,23 @@ mod imp {
                     }
                     Err(message) => Some(Reply::Error { message }),
                 },
-                Ok(Request::Send { session, line }) => pool
-                    .send_line(&session, &line)
-                    .err()
-                    .map(|message| Reply::Error { message }),
+                Ok(Request::Send { session, line }) => {
+                    audit_send(conn_id, client_uid, &session, &line);
+                    pool.send_line(&session, &line)
+                        .err()
+                        .map(|message| Reply::Error { message })
+                }
                 Ok(Request::Stop { session }) => {
                     pool.stop_session(&session);
+                    None
+                }
+                Ok(Request::SetHistory { session, enabled }) => {
+                    let mut disabled = shared.history_disabled.lock().unwrap();
+                    if enabled {
+                        disabled.remove(&session);
+                    } else {
+                        disabled.insert(session);
+                    }
                     None
                 }
                 Ok(Request::Status) => Some(Reply::Status {
@@ -381,6 +416,73 @@ mod imp {
         }
     }
 
+    /// Peer uid of a unix socket, when the platform can report one.
+    #[cfg(target_os = "linux")]
+    fn peer_uid(stream: &UnixStream) -> Option<u32> {
+        use std::os::unix::io::AsRawFd;
+        let mut cred = libc::ucred {
+            pid: 0,
+            uid: 0,
+            gid: 0,
+        };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PEERCRED,
+                &mut cred as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        (rc == 0).then_some(cred.uid)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn peer_uid(_stream: &UnixStream) -> Option<u32> {
+        None
+    }
+
+    /// One audit record for a `send`. Terminal input can contain anything the
+    /// user or an agent typed, so the log keeps metadata only: who, which
+    /// session, and how much. Content stays out of the file.
+    fn audit_record(
+        conn_id: u64,
+        uid: Option<u32>,
+        session: &str,
+        line: &str,
+        at: u64,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "at": at,
+            "event": "send",
+            "conn": conn_id,
+            "uid": uid,
+            "session": session,
+            "bytes": line.len(),
+        })
+    }
+
+    fn audit_send(conn_id: u64, uid: Option<u32>, session: &str, line: &str) {
+        let at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let path = muis_core::paths::state_dir().join("audit.log");
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let record = audit_record(conn_id, uid, session, line, at);
+        let opened = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&path);
+        if let Ok(mut file) = opened {
+            let _ = writeln!(file, "{record}");
+        }
+    }
+
     /// Exit once nobody has been attached for `idle` seconds. `0` disables it:
     /// a daemon holding running agents should not be killed by a timer.
     fn start_idle_monitor(clients: Arc<AtomicUsize>, last_empty: Arc<Mutex<Instant>>, idle: u64) {
@@ -398,5 +500,21 @@ mod imp {
                 std::process::exit(0);
             }
         });
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn audit_record_is_metadata_only() {
+            let record = audit_record(7, Some(1000), "s1", "secret input\n", 42);
+            assert_eq!(record["event"], "send");
+            assert_eq!(record["session"], "s1");
+            assert_eq!(record["bytes"], 13);
+            assert_eq!(record["uid"], 1000);
+            assert!(record.get("line").is_none());
+            assert!(!record.to_string().contains("secret"));
+        }
     }
 }

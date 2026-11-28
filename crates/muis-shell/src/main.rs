@@ -87,6 +87,20 @@ fn worktree_create(cwd: String, name: String) -> Result<String, String> {
         .map(|path| path.display().to_string())
 }
 
+/// Toggle the WebView inspector. The browser pane is cross-origin, so this
+/// inspects the chrome and terminal, not the framed page; `devtools` is
+/// enabled for release builds in Cargo.toml.
+#[tauri::command]
+fn toggle_devtools(window: tauri::WebviewWindow) -> bool {
+    let open = window.is_devtools_open();
+    if open {
+        window.close_devtools();
+    } else {
+        window.open_devtools();
+    }
+    !open
+}
+
 /// Listening TCP ports whose owner lives in (or below) `cwd`. Read-only
 /// `/proc` scraping, used for the tab tooltip and the control surface.
 #[tauri::command]
@@ -352,10 +366,13 @@ pub struct AgentSession {
     pub id: String,
     pub title: String,
     pub directory: String,
+    /// The opencode project this session belongs to, across its worktrees.
+    #[serde(rename = "projectId")]
+    pub project_id: String,
 }
 
 /// Parse the JSON emitted by `opencode session list --format json`. Unknown
-/// fields are ignored; a missing title/directory defaults to empty.
+/// fields are ignored; a missing title/directory/project id defaults to empty.
 fn parse_agent_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
     #[derive(serde::Deserialize)]
     struct Raw {
@@ -364,6 +381,8 @@ fn parse_agent_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
         title: String,
         #[serde(default)]
         directory: String,
+        #[serde(default, rename = "projectId")]
+        project_id: String,
     }
     let raw: Vec<Raw> = serde_json::from_str(json).map_err(|e| e.to_string())?;
     Ok(raw
@@ -372,6 +391,7 @@ fn parse_agent_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
             id: r.id,
             title: r.title,
             directory: r.directory,
+            project_id: r.project_id,
         })
         .collect())
 }
@@ -452,6 +472,7 @@ async fn codex_sessions() -> Vec<AgentSession> {
                 id: s.id,
                 title: String::new(),
                 directory: s.directory,
+                project_id: String::new(),
             })
             .collect()
     })
@@ -754,6 +775,12 @@ fn shell_integration_cli(mut args: impl Iterator<Item = String>) -> Option<i32> 
 
 fn main() {
     // CLI modes exit before Tauri starts; a normal launch falls through.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // `muis view FILE` is the documented viewer entry point; the same code
+    // backs `muis-agent view`, so keep one implementation.
+    if raw.first().map(String::as_str) == Some("view") {
+        std::process::exit(muis_agent::run_with(raw));
+    }
     if let Some(code) = shell_integration_cli(std::env::args().skip(1)) {
         std::process::exit(code);
     }
@@ -793,6 +820,7 @@ fn main() {
             set_taskbar_progress,
             theme_packs,
             list_ports,
+            toggle_devtools,
             worktree_create,
             view_file,
             notify_clickable,
@@ -974,7 +1002,7 @@ mod tests {
     #[test]
     fn parses_opencode_session_list_json() {
         let parsed = parse_agent_sessions(
-            r#"[{"id":"ses_a1","title":"Fix it","directory":"/p","extra":1}]"#,
+            r#"[{"id":"ses_a1","title":"Fix it","directory":"/p","projectId":"proj_1","extra":1}]"#,
         )
         .unwrap();
         assert_eq!(
@@ -983,6 +1011,7 @@ mod tests {
                 id: "ses_a1".into(),
                 title: "Fix it".into(),
                 directory: "/p".into(),
+                project_id: "proj_1".into(),
             }]
         );
         assert!(parse_agent_sessions("not json").is_err());

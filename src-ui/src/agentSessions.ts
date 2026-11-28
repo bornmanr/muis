@@ -15,6 +15,8 @@ export interface AgentSessionInfo {
   id: string;
   title: string;
   directory: string;
+  /** opencode's project id; absent for non-opencode listings. */
+  projectId?: string;
 }
 
 /** Agents muis can resume exactly. */
@@ -77,6 +79,40 @@ export function dirsCompatible(
   const right = isWindowsPath(x) && isWindowsPath(y) ? y.toLowerCase() : y;
   if (left === right) return true;
   return left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
+}
+
+/**
+ * The opencode project a tab belongs to, inferred from its session list.
+ * `opencode session list` is scoped to the project of the directory it runs
+ * in, so every listed session belongs to the tab's project. A session still
+ * under the tab's cwd is preferred; when the tab's session has been moved
+ * into a worktree, the single project id in the list is still the tab's.
+ */
+export function projectIdForTab(
+  sessions: readonly AgentSessionInfo[],
+  cwd: string,
+): string | null {
+  const local = sessions.find((s) => s.projectId && dirsCompatible(s.directory, cwd));
+  if (local?.projectId) return local.projectId;
+  const ids = new Set(
+    sessions.map((s) => s.projectId).filter((id): id is string => Boolean(id)),
+  );
+  return ids.size === 1 ? [...ids][0]! : null;
+}
+
+/**
+ * True when a listed session belongs to the tab. opencode can move a session
+ * into a git worktree of the same project, which makes its directory a
+ * sibling of the tab's cwd rather than a parent or child; the shared project
+ * id still identifies it. A session from another project never matches.
+ */
+export function sessionBelongsToTab(
+  session: AgentSessionInfo,
+  cwd: string,
+  projectId: string | null,
+): boolean {
+  if (dirsCompatible(session.directory, cwd)) return true;
+  return Boolean(projectId && session.projectId === projectId);
 }
 
 /** Only ids muis is willing to write into a shell. */
@@ -239,17 +275,19 @@ export function isOpencodeTitle(label: string): boolean {
 
 /**
  * Best session for a restored tab, from opencode's session list: scoped to
- * the tab's directory, exact title match first, then prefix match (the tab
- * label may be truncated). Most recently listed wins ties.
+ * the tab's project (including worktrees it was moved into), exact title
+ * match first, then prefix match (the tab label may be truncated). Most
+ * recently listed wins ties.
  */
 export function pickSessionByTitle(
   sessions: AgentSessionInfo[],
   label: string,
   cwd: string,
+  projectId: string | null = projectIdForTab(sessions, cwd),
 ): string | null {
   const want = opencodeTitleFromLabel(label).toLowerCase();
   if (!want) return null;
-  const pool = sessions.filter((s) => dirsCompatible(s.directory, cwd));
+  const pool = sessions.filter((s) => sessionBelongsToTab(s, cwd, projectId));
   if (pool.length === 0) return null;
   const norm = (s: AgentSessionInfo) => s.title.trim().toLowerCase();
   let matches = pool.filter((s) => norm(s) === want);
@@ -323,8 +361,10 @@ export function resolveCodexSession(
 
 /**
  * The session a restored opencode tab should resume, or null to leave it as
- * a plain shell. Only sessions present in the live list for this directory
- * are eligible; a deleted session never launches a broken opencode.
+ * a plain shell. Only sessions present in the live list for this project are
+ * eligible; a deleted session never launches a broken opencode. A session
+ * opencode moved into a worktree is still eligible when it carries the same
+ * project id as the tab.
  */
 export function resolveRestoreSession(
   tab: Pick<Tab, "agentKind" | "agentSession" | "agentSessionDir" | "agentTitle" | "title" | "cwd">,
@@ -336,10 +376,11 @@ export function resolveRestoreSession(
   if (kind === "codex" || kind === "claude") return null;
   if (kind === null && !tab.agentTitle) return null;
   if (!tab.agentSession && !tab.agentTitle) return null;
+  const projectId = projectIdForTab(sessions, tab.cwd);
   const byDir = (id: string) => sessions.find(
     (s) =>
       s.id === id &&
-      (dirsCompatible(s.directory, tab.cwd) ||
+      (sessionBelongsToTab(s, tab.cwd, projectId) ||
         (!s.directory && dirsCompatible(tab.agentSessionDir, tab.cwd))),
   );
 
@@ -347,11 +388,11 @@ export function resolveRestoreSession(
     const known = byDir(tab.agentSession);
     if (known) return known.id;
     // The list is authoritative. A stored id that is not in it was deleted
-    // (or belongs to another directory); fall through to the title match.
+    // (or belongs to another project); fall through to the title match.
   }
 
   const label = tab.agentTitle || (isOpencodeTitle(tab.title) ? tab.title : "");
-  const byTitle = label ? pickSessionByTitle(sessions, label, tab.cwd) : null;
+  const byTitle = label ? pickSessionByTitle(sessions, label, tab.cwd, projectId) : null;
   return validSessionId(byTitle) ? byTitle : null;
 }
 

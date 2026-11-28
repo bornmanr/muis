@@ -3,6 +3,7 @@ import {
   MUIS_THEME,
   colorFor,
   registerThemePacks,
+  resetThemePacks,
   sessionColorMap,
   themeNames,
   xtermTheme,
@@ -88,5 +89,24 @@ describe("muis theme", () => {
     // A pack feeds the terminal theme exactly like a built-in.
     expect(xtermTheme("ember").cursor).toBe("#ec5b2b");
     expect(THEMES.ember.promptPath).toBe("#e5c07b");
+  });
+
+  it("drops packs again on reset so a deleted file disappears", () => {
+    registerThemePacks({
+      gone: { accent: "#123456", accent2: "#123456", green: "#123456", promptPath: "#123456" },
+    });
+    expect(themeNames()).toContain("gone");
+    resetThemePacks();
+    expect(themeNames()).not.toContain("gone");
+    expect(themeNames()).toEqual([
+      "default",
+      "tokyo-night",
+      "gruvbox",
+      "dracula",
+      "catppuccin",
+      "nord",
+      "veldmuis",
+      "orng",
+    ]);
   });
 });

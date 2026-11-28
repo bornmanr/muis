@@ -28,6 +28,7 @@ pub fn content_type(path: &str) -> &'static str {
         "jpg" | "jpeg" => "image/jpeg",
         "gif" => "image/gif",
         "webp" => "image/webp",
+        "webmanifest" => "application/manifest+json",
         "ico" => "image/x-icon",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
@@ -67,6 +68,10 @@ mod tests {
     fn mime_types_cover_the_bundle() {
         assert!(content_type("assets/index-abc123.js").starts_with("text/javascript"));
         assert!(content_type("style.css").starts_with("text/css"));
+        assert_eq!(
+            content_type("manifest.webmanifest"),
+            "application/manifest+json"
+        );
         assert_eq!(content_type("noext"), "application/octet-stream");
     }
 

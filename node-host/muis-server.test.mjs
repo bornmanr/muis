@@ -150,6 +150,129 @@ test("test mode persists nothing", async () => {
   assert.equal(fs.existsSync(path.join(home, "state", "sessions.json")), false);
 });
 
+test("attaches to a daemon and detaches without stopping", { skip: !UNIX }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muis-node-daemon-"));
+  const socketPath = path.join(dir, "daemon.sock");
+  const requests = [];
+  let stops = 0;
+  const marker = "daemon-attach-ok\n";
+  const daemon = net.createServer((connection) => {
+    connection.setEncoding("utf8");
+    let buffer = "";
+    connection.on("data", (chunk) => {
+      buffer += chunk;
+      let cut;
+      while ((cut = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 1);
+        if (!line.trim()) continue;
+        const request = JSON.parse(line);
+        requests.push(request.type);
+        if (request.type === "hello") {
+          connection.write(JSON.stringify({ type: "hello", role: request.role }) + "\n");
+        } else if (request.type === "spawn") {
+          connection.write(
+            JSON.stringify({
+              type: "event",
+              session_id: request.session,
+              frame: {
+                type: "output",
+                pty_id: "t1",
+                data_b64: Buffer.from(marker).toString("base64"),
+              },
+            }) + "\n",
+          );
+        } else if (request.type === "stop") {
+          stops += 1;
+        }
+      }
+    });
+    connection.on("error", () => {});
+  });
+  await new Promise((resolve) => daemon.listen(socketPath, resolve));
+
+  const dist = path.join(dir, "dist");
+  fs.mkdirSync(dist, { recursive: true });
+  fs.writeFileSync(path.join(dist, "index.html"), "<!doctype html><html></html>");
+
+  const host = spawn(
+    process.execPath,
+    [
+      path.join(HERE, "muis-server.mjs"),
+      "--no-open",
+      "--port",
+      "0",
+      "--root",
+      dist,
+      "--daemon",
+      socketPath,
+    ],
+    {
+      env: {
+        ...process.env,
+        MUIS_HOME: dir,
+        MUIS_SOCKET_NAME: `${SOCKET_NAME}-daemon-${process.pid}`,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const banner = await new Promise((resolve, reject) => {
+    let output = "";
+    const timer = setTimeout(() => reject(new Error(`no banner: ${output}`)), 20000);
+    host.stdout.on("data", (chunk) => {
+      output += chunk;
+      const match = output.match(/muis serve: http:\/\/127\.0\.0\.1:(\d+)\/\?t=([0-9a-f]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve({ port: Number(match[1]), token: match[2] });
+      }
+    });
+    host.on("exit", (code) => reject(new Error(`host exited ${code}: ${output}`)));
+  });
+
+  const readMarker = (ws) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no daemon replay")), 10000);
+      let seen = "";
+      ws.on("message", (data) => {
+        const frame = JSON.parse(String(data));
+        if (frame.frame?.data_b64) {
+          seen += Buffer.from(frame.frame.data_b64, "base64").toString("utf8");
+          if (seen.includes(marker.trim())) {
+            clearTimeout(timer);
+            resolve(seen);
+          }
+        }
+      });
+    });
+
+  const url = `ws://127.0.0.1:${banner.port}/ws?t=${banner.token}`;
+  const first = new WebSocket(url);
+  await new Promise((resolve) => first.on("open", resolve));
+  const replayed = readMarker(first);
+  first.send(JSON.stringify({ op: "spawn", session_id: "s1" }));
+  assert.ok((await replayed).includes(marker.trim()));
+
+  first.close();
+  await new Promise((resolve) => first.on("close", resolve));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  assert.equal(stops, 0, "closing the tab must detach, not stop the worker");
+  assert.ok(requests.includes("spawn"));
+  assert.ok(!requests.includes("stop"));
+
+  const second = new WebSocket(url);
+  await new Promise((resolve) => second.on("open", resolve));
+  const replayedAgain = readMarker(second);
+  second.send(JSON.stringify({ op: "spawn", session_id: "s1" }));
+  assert.ok((await replayedAgain).includes(marker.trim()));
+  second.close();
+
+  host.kill();
+  await new Promise((resolve) => daemon.close(resolve));
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("runs a real shell over the websocket", { skip: !UNIX }, async () => {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?t=${token}`);
   await new Promise((resolve, reject) => {

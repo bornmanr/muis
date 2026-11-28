@@ -184,6 +184,30 @@ pub fn render(hits: &[Hit]) -> String {
     out
 }
 
+/// Empty every history file, keeping the files themselves.
+///
+/// Truncating rather than unlinking matters while the daemon is running: it
+/// holds an append handle per session, and a deleted inode would keep growing
+/// invisibly. Returns how many files were cleared.
+pub fn clear(dir: &Path) -> std::io::Result<usize> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut cleared = 0;
+    for path in entries.flatten().map(|e| e.path()) {
+        let name = path.to_string_lossy();
+        if !(path.extension().and_then(|e| e.to_str()) == Some("log") || name.ends_with(".log.1")) {
+            continue;
+        }
+        let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+        file.set_len(0)?;
+        cleared += 1;
+    }
+    Ok(cleared)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -235,6 +259,32 @@ mod tests {
         file.append(b"nothing").unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("s1.log")).unwrap(), "");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clear_empties_every_generation_and_keeps_the_files() {
+        let dir = temp_dir("clear");
+        let mut file = HistoryFile::open(&dir, "s1", 8).unwrap();
+        file.append(b"12345678").unwrap();
+        file.append(b"abcdefgh").unwrap();
+        std::fs::write(dir.join("notes.txt"), "keep me").unwrap();
+
+        assert_eq!(clear(&dir).unwrap(), 2);
+        assert_eq!(std::fs::read_to_string(dir.join("s1.log")).unwrap(), "");
+        assert_eq!(std::fs::read_to_string(dir.join("s1.log.1")).unwrap(), "");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "keep me"
+        );
+        assert!(search(&dir, "1234", 5).is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clear_on_a_missing_directory_is_not_an_error() {
+        let dir = std::env::temp_dir().join(format!("muis-history-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clear(&dir).unwrap(), 0);
     }
 
     #[test]

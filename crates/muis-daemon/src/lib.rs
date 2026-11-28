@@ -132,6 +132,18 @@ impl WorkerPool {
             // Captured (not null) so worker panics land in the log instead of
             // vanishing; the worker speaks JSON on stdout, so stderr is free.
             .stderr(Stdio::piped());
+        // A daemon that is killed -9 cannot reap its workers. Ask the kernel
+        // to terminate them with it instead of leaving orphaned ptys behind.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
         let mut child = command.spawn().map_err(|e| {
             log::error!("failed to start worker ({}): {e}", launch.0.display());
             format!("failed to start muis-worker: {e}")

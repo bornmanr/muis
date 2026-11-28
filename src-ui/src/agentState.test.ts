@@ -96,6 +96,19 @@ describe("AgentStateTracker", () => {
     expect(t.stateOf("t1", 2_000)).toBe(null);
     expect(t.waiting(2_000)).toEqual([]);
   });
+
+  it("counts working transitions as turns and forgets them", () => {
+    const t = new AgentStateTracker();
+    expect(t.turnsOf("t1")).toBe(0);
+    t.report("t1", report({ state: "working", at: 1 }));
+    t.report("t1", report({ state: "working", at: 2 }));
+    expect(t.turnsOf("t1")).toBe(1);
+    t.report("t1", report({ state: "done", at: 3 }));
+    t.report("t1", report({ state: "working", at: 4 }));
+    expect(t.turnsOf("t1")).toBe(2);
+    t.forget("t1");
+    expect(t.turnsOf("t1")).toBe(0);
+  });
 });
 
 describe("labels", () => {

@@ -18,6 +18,9 @@ pub struct AgentSession {
     pub id: String,
     pub title: String,
     pub directory: String,
+    /// The opencode project this session belongs to, across its worktrees.
+    #[serde(rename = "projectId", default)]
+    pub project_id: String,
 }
 
 const PLUGIN_FILE: &str = "muis.js";
@@ -200,6 +203,8 @@ pub fn parse_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
         title: String,
         #[serde(default)]
         directory: String,
+        #[serde(default, rename = "projectId")]
+        project_id: String,
     }
     let raw: Vec<Raw> = serde_json::from_str(json).map_err(|e| e.to_string())?;
     Ok(raw
@@ -208,6 +213,7 @@ pub fn parse_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
             id: r.id,
             title: r.title,
             directory: r.directory,
+            project_id: r.project_id,
         })
         .collect())
 }
@@ -226,12 +232,16 @@ mod tests {
 
     #[test]
     fn sessions_parse_ignores_unknown_fields_and_defaults() {
-        let list =
-            parse_sessions(r#"[{"id":"ses_1","title":"t","directory":"/p","extra":1}]"#).unwrap();
+        let list = parse_sessions(
+            r#"[{"id":"ses_1","title":"t","directory":"/p","projectId":"proj_1","extra":1}]"#,
+        )
+        .unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, "ses_1");
+        assert_eq!(list[0].project_id, "proj_1");
         let bare = parse_sessions(r#"[{"id":"ses_2"}]"#).unwrap();
         assert_eq!(bare[0].title, "");
+        assert_eq!(bare[0].project_id, "");
     }
 
     #[test]

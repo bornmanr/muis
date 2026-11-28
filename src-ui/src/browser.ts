@@ -75,3 +75,43 @@ export function hostOf(url: string): string {
     return "";
   }
 }
+
+/**
+ * Browser-pane history. The pane is an iframe, so the document's own history
+ * is cross-origin and unreadable; this keeps the URLs the user entered.
+ */
+export interface UrlHistory {
+  entries: string[];
+  index: number;
+}
+
+export function emptyHistory(): UrlHistory {
+  return { entries: [], index: -1 };
+}
+
+/** Push a new URL, dropping any forward entries. No-op for the same URL. */
+export function pushUrl(state: UrlHistory, url: string): UrlHistory {
+  if (state.entries[state.index] === url) return state;
+  const entries = state.entries.slice(0, state.index + 1);
+  entries.push(url);
+  return { entries, index: entries.length - 1 };
+}
+
+/**
+ * Step `delta` entries back or forward. Returns the URL to show, or null when
+ * the step is out of range (the caller then leaves the pane alone).
+ */
+export function stepUrl(state: UrlHistory, delta: number): { state: UrlHistory; url: string | null } {
+  if (state.entries.length === 0) return { state, url: null };
+  const index = Math.max(0, Math.min(state.index + delta, state.entries.length - 1));
+  if (index === state.index) return { state, url: null };
+  return { state: { ...state, index }, url: state.entries[index] };
+}
+
+export function canGoBack(state: UrlHistory): boolean {
+  return state.index > 0;
+}
+
+export function canGoForward(state: UrlHistory): boolean {
+  return state.index >= 0 && state.index < state.entries.length - 1;
+}
