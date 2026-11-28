@@ -59,14 +59,14 @@ export function opencodeStub() {
   if (process.platform === "win32") {
     fs.writeFileSync(
       path.join(dir, "opencode.cmd"),
-      '@echo off\r\nif "%1"=="session" (\r\n  echo [{"id":"ses_parity","title":"Parity","directory":"%CD%","extra":1}]\r\n) else (exit /b 0)\r\n',
+      '@echo off\r\nif "%1"=="session" (\r\n  echo [{"id":"ses_parity","title":"Parity","directory":"%CD%","projectId":"proj_parity","extra":1}]\r\n) else (exit /b 0)\r\n',
     );
   } else {
     fs.writeFileSync(
       path.join(dir, "opencode"),
       `#!/bin/sh
 case "$1" in
-  session) printf '[{"id":"ses_parity","title":"Parity","directory":"%s","extra":1}]\\n' "$PWD" ;;
+  session) printf '[{"id":"ses_parity","title":"Parity","directory":"%s","projectId":"proj_parity","extra":1}]\\n' "$PWD" ;;
   *) exit 0 ;;
 esac
 `,
