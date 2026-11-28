@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   SNOR_MAX_CONTEXT_CHARS,
   SNOR_MAX_SAVED_TURNS,
+  buildSessionsCard,
   buildSnorContext,
   formatBytes,
   scrubSecrets,
@@ -184,5 +185,55 @@ describe("snor labels", () => {
     expect(formatBytes(1536)).toBe("1.50 KiB");
     expect(formatBytes(1117320736)).toBe("1.04 GiB");
     expect(formatBytes(5027783488)).toBe("4.68 GiB");
+  });
+});
+
+describe("snor sessions card", () => {
+  it("lists every session, its tabs and the agent state", () => {
+    const card = buildSessionsCard({
+      sessions: [
+        {
+          name: "muis",
+          dir: "/home/x/Projects/muis",
+          active: true,
+          tabs: [
+            { title: "Terminal 2", cwd: "/home/x/Projects/muis", state: "working", active: true },
+            { title: "fish", cwd: "/home/x" },
+          ],
+        },
+        {
+          name: "veldmuis",
+          dir: "/home/x/Projects/veldmuis",
+          tabs: [{ title: "agent", cwd: "/home/x/Projects/veldmuis", state: "blocked" }],
+        },
+      ],
+    });
+    expect(card.chips).toEqual(["2 sessions", "3 tabs"]);
+    expect(card.text).toContain("muis sessions (2), 3 tabs total:");
+    expect(card.text).toContain("- muis (2 tabs, current) — /home/x/Projects/muis");
+    expect(card.text).toContain("  * Terminal 2 — /home/x/Projects/muis — working");
+    expect(card.text).toContain("  - fish — /home/x");
+    expect(card.text).toContain("- veldmuis (1 tab) — /home/x/Projects/veldmuis");
+    expect(card.text).toContain("  - agent — /home/x/Projects/veldmuis — blocked");
+  });
+
+  it("says so when there is nothing to summarise", () => {
+    expect(buildSessionsCard({ sessions: [] })).toEqual({
+      chips: ["0 sessions", "0 tabs"],
+      text: "muis sessions: none.",
+    });
+  });
+
+  it("caps sessions and tabs instead of flooding the context", () => {
+    const card = buildSessionsCard({
+      sessions: Array.from({ length: 10 }, (_, i) => ({
+        name: `ws${i}`,
+        tabs: Array.from({ length: 8 }, (_, j) => ({ title: `t${j}` })),
+      })),
+      maxSessions: 2,
+      maxTabsPerSession: 3,
+    });
+    expect(card.text).toContain("… 8 more sessions");
+    expect(card.text.split("… 5 more tabs").length - 1).toBe(2);
   });
 });

@@ -291,7 +291,10 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
   Choose a GGUF model in settings (download one of the three verified
   presets, or browse to your own); it needs `llama-server` (Arch:
   `llama-cpp`). The model runs as a supervised loopback process and text
-  never leaves the machine. Explicit read-only lookups: `/git`,
+  never leaves the machine. One panel serves every session and every
+  prompt carries the sessions card (tabs, cwds, agent states). The
+  system prompt is `~/.config/muis/snor-system.md`, seeded on first use
+  and opened from settings. Explicit read-only lookups: `/git`,
   `/docs`, `/file <path>`, `/todos`, and `/sessions` (workspace-scoped;
   opencode todo counts come from the muis plugin). See
   `docs/snor-plan.md`.

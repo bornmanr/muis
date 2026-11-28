@@ -16,6 +16,7 @@ mod persist;
 mod shell_integration;
 mod snor;
 mod snor_models;
+mod snor_prompt;
 mod snor_tools;
 
 use backend::Backend;
@@ -702,6 +703,22 @@ fn snor_cancel(engine: tauri::State<'_, Arc<SnorEngine>>) {
     engine.cancel();
 }
 
+/* ---------------- Snor system prompt ---------------- */
+
+/// Path of the user-editable prompt file. Reading it seeds the file when it
+/// is missing, so settings can open a real file on a fresh install.
+#[tauri::command]
+fn snor_prompt_path() -> String {
+    muis_core::paths::snor_prompt_file()
+        .display()
+        .to_string()
+}
+
+#[tauri::command]
+fn snor_prompt_load() -> Result<String, String> {
+    snor_prompt::load(&muis_core::paths::snor_prompt_file())
+}
+
 /* ---------------- Snor read-only workspace lookups ---------------- */
 
 #[tauri::command]
@@ -957,6 +974,8 @@ fn main() {
             snor_models,
             snor_model_download,
             snor_model_delete,
+            snor_prompt_path,
+            snor_prompt_load,
             ui_reply
         ])
         .setup(|app| {

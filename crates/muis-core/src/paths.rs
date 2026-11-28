@@ -119,10 +119,16 @@ pub fn sessions_file() -> PathBuf {
     state_dir().join("sessions.json")
 }
 
-/// Per-workspace Snor conversations. Terminal context is never written
-/// here; only the user's prompts and the model's answers.
+/// The shared Snor conversation. Terminal context is never written here;
+/// only the user's prompts and the model's answers.
 pub fn snor_history_file() -> PathBuf {
     state_dir().join("snor.json")
+}
+
+/// User-editable Snor system prompt. Seeded from the built-in default on
+/// first use, so it can be opened and edited without touching the app.
+pub fn snor_prompt_file() -> PathBuf {
+    config_dir().join("snor-system.md")
 }
 
 /// Downloaded GGUF presets. Weights are never bundled with muis.
@@ -142,6 +148,7 @@ mod tests {
         assert_eq!(sessions_file(), state_dir().join("sessions.json"));
         assert_eq!(snor_history_file(), state_dir().join("snor.json"));
         assert_eq!(snor_models_dir(), state_dir().join("models"));
+        assert_eq!(snor_prompt_file(), config_dir().join("snor-system.md"));
     }
 
     #[test]

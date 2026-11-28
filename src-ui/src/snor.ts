@@ -134,6 +134,100 @@ export function buildSnorContext(input: SnorContextInput): SnorContext {
   return { chips, text };
 }
 
+/** One tab as offered to the sessions card. */
+export interface SnorSessionTabInfo {
+  title?: string;
+  cwd?: string;
+  /** Agent state from the tracker; unknown states are passed through. */
+  state?: string | null;
+  active?: boolean;
+}
+
+/** One muis session (workspace) as offered to the sessions card. */
+export interface SnorSessionInfo {
+  name: string;
+  dir?: string;
+  tabs: SnorSessionTabInfo[];
+  /** Marks the session the window is looking at. */
+  active?: boolean;
+}
+
+export interface SnorSessionsInput {
+  sessions: SnorSessionInfo[];
+  /** Session rows to include; the rest are summarised. */
+  maxSessions?: number;
+  maxTabsPerSession?: number;
+}
+
+export interface SnorSessionsCard {
+  chips: string[];
+  /** Text block for the prompt; always describes the sessions. */
+  text: string;
+}
+
+const SESSIONS_MAX_SESSIONS = 8;
+const SESSIONS_MAX_TABS = 5;
+const SESSION_NAME_CHARS = 48;
+const SESSION_VERB_CHARS = 60;
+
+function compact(value: string | undefined, max: number): string {
+  const text = (value ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
+/**
+ * The manager card: every session, its tabs, where they are and what the
+ * agents are doing. Built from the store, never from the filesystem, so it
+ * is cheap enough to attach to every prompt.
+ */
+export function buildSessionsCard(input: SnorSessionsInput): SnorSessionsCard {
+  const sessions = input.sessions ?? [];
+  const maxSessions = input.maxSessions ?? SESSIONS_MAX_SESSIONS;
+  const maxTabs = input.maxTabsPerSession ?? SESSIONS_MAX_TABS;
+  const tabCount = sessions.reduce((sum, session) => sum + session.tabs.length, 0);
+  const chips = [
+    `${sessions.length} session${sessions.length === 1 ? "" : "s"}`,
+    `${tabCount} tab${tabCount === 1 ? "" : "s"}`,
+  ];
+  if (sessions.length === 0) {
+    return { chips, text: "muis sessions: none." };
+  }
+
+  const lines: string[] = [
+    `muis sessions (${sessions.length}), ${tabCount} tab${tabCount === 1 ? "" : "s"} total:`,
+  ];
+  for (const session of sessions.slice(0, maxSessions)) {
+    const tabs = session.tabs;
+    const count = `${tabs.length} tab${tabs.length === 1 ? "" : "s"}`;
+    const marker = session.active ? ", current" : "";
+    const dir = compact(session.dir, SESSION_VERB_CHARS);
+    lines.push(
+      `- ${compact(session.name, SESSION_NAME_CHARS) || "(unnamed)"} (${count}${marker})` +
+        (dir ? ` — ${dir}` : ""),
+    );
+    if (tabs.length === 0) {
+      lines.push("  (no tabs)");
+      continue;
+    }
+    for (const tab of tabs.slice(0, maxTabs)) {
+      const fields = [
+        `${tab.active ? "*" : "-"} ${compact(tab.title, SESSION_VERB_CHARS) || "(untitled)"}`,
+        compact(tab.cwd, SESSION_VERB_CHARS),
+        compact(tab.state ?? "", SESSION_VERB_CHARS),
+      ].filter(Boolean);
+      lines.push(`  ${fields.join(" — ")}`);
+    }
+    if (tabs.length > maxTabs) {
+      lines.push(`  … ${tabs.length - maxTabs} more tab${tabs.length - maxTabs === 1 ? "" : "s"}`);
+    }
+  }
+  if (sessions.length > maxSessions) {
+    lines.push(`… ${sessions.length - maxSessions} more session${sessions.length - maxSessions === 1 ? "" : "s"}`);
+  }
+  return { chips, text: lines.join("\n") };
+}
+
 /**
  * Mask likely secrets in terminal text. Best effort, deliberately
  * conservative: known token shapes and `key = value` credential lines,

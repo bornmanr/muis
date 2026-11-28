@@ -43,14 +43,9 @@ export interface SnorConfig {
   contextLines: number;
   /** Mask likely secrets in attached context before sending/showing it. */
   scrubSecrets: boolean;
-  /** System prompt sent before the conversation. */
-  systemPrompt: string;
   /** Docked panel width in pixels. */
   panelWidth: number;
 }
-
-export const SNOR_DEFAULT_SYSTEM_PROMPT =
-  "Answer only from the supplied context. If it is not there, say you do not know.";
 
 export function defaultSnorConfig(): SnorConfig {
   return {
@@ -61,7 +56,6 @@ export function defaultSnorConfig(): SnorConfig {
     temperature: 0.2,
     contextLines: 0,
     scrubSecrets: false,
-    systemPrompt: SNOR_DEFAULT_SYSTEM_PROMPT,
     panelWidth: 380,
   };
 }
@@ -101,7 +95,6 @@ export function snorConfigFromJSON(raw: unknown): SnorConfig {
         : base.contextLines,
     scrubSecrets:
       typeof r.scrubSecrets === "boolean" ? r.scrubSecrets : base.scrubSecrets,
-    systemPrompt: typeof r.systemPrompt === "string" ? r.systemPrompt : base.systemPrompt,
     panelWidth:
       typeof r.panelWidth === "number"
         ? clampSnorPanelWidth(r.panelWidth)

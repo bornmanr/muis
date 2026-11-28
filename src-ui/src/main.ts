@@ -23,7 +23,7 @@ import { QueryHistory } from "./history";
 import { WorkerClient, type Transport } from "./worker";
 import { SearchController } from "./search";
 import { SidePanelRegistry } from "./panels";
-import { buildSnorContext, formatBytes, parseSnorHistory, parseSnorSlash, scrubSecrets, serializeSnorHistory, snorModelName, snorPrompt, snorStateLabel, type SnorTurn } from "./snor";
+import { buildSessionsCard, buildSnorContext, formatBytes, parseSnorHistory, parseSnorSlash, scrubSecrets, serializeSnorHistory, snorModelName, snorPrompt, snorStateLabel, type SnorTurn } from "./snor";
 import { newActivityState, isTabBusy, anyTabBusy, forgetTab } from "./activity";
 import { OscParser, type NotifyEvent } from "./osc";
 import { CommandTracker, tabLabel as tabLabelOf } from "./commandbar";
@@ -2028,6 +2028,8 @@ let snorStatus: SnorEngineStatus = {
   server: null,
 };
 let snorServerMissing = false;
+/** One panel for the whole window: every session shares this conversation. */
+const SNOR_CONVERSATION = "global";
 const snorConversations = new Map<string, SnorTurn[]>();
 /** Conversation receiving the current stream, even if the user switches. */
 let snorActive: SnorTurn[] | null = null;
@@ -2043,13 +2045,45 @@ let snorPreviewEl: HTMLElement | null = null;
 let snorPreviewBtn: HTMLButtonElement | null = null;
 
 function snorConversation(): SnorTurn[] {
-  const id = store.currentWorkspace()?.id ?? "none";
-  let list = snorConversations.get(id);
+  let list = snorConversations.get(SNOR_CONVERSATION);
   if (!list) {
     list = [];
-    snorConversations.set(id, list);
+    snorConversations.set(SNOR_CONVERSATION, list);
   }
   return list;
+}
+
+/** Every session and tab, for the manager card the panel always attaches. */
+function snorSessions() {
+  const now = Date.now();
+  const current = store.currentWorkspace();
+  return buildSessionsCard({
+    sessions: store.workspaces.map((ws) => ({
+      name: ws.name,
+      dir: ws.dir,
+      active: ws === current,
+      tabs: ws.tabs.map((tab, index) => ({
+        title: tab.title,
+        cwd: tab.cwd,
+        state: agentStates.stateOf(tab.id, now),
+        active: ws === current && ws.active === index,
+      })),
+    })),
+  });
+}
+
+/** The user-editable system prompt; the shell seeds the file on first read. */
+let snorPromptPath = "";
+let snorPromptText = "";
+
+async function loadSnorPrompt(): Promise<void> {
+  if (!IN_TAURI) return;
+  try {
+    snorPromptText = await invoke<string>("snor_prompt_load");
+    snorPromptPath = await invoke<string>("snor_prompt_path");
+  } catch {
+    /* the panel still works with no system prompt */
+  }
 }
 
 let snorSaveTimer: number | null = null;
@@ -2072,8 +2106,16 @@ async function loadSnorHistory(): Promise<void> {
   try {
     const raw = await invoke<string>("snor_history_load");
     const saved = parseSnorHistory(raw ?? "");
-    for (const [id, turns] of Object.entries(saved.conversations)) {
-      if (!snorConversations.has(id)) snorConversations.set(id, turns);
+    const shared = saved.conversations[SNOR_CONVERSATION];
+    if (shared) {
+      snorConversations.set(SNOR_CONVERSATION, shared);
+    } else {
+      // Earlier builds kept one conversation per workspace; adopt the
+      // longest so upgrading keeps a history in the single panel.
+      const longest = Object.values(saved.conversations).sort(
+        (a, b) => b.length - a.length,
+      )[0];
+      if (longest) snorConversations.set(SNOR_CONVERSATION, longest);
     }
     if (sidePanels.visible() === "snor") renderSnor();
   } catch {
@@ -2221,9 +2263,12 @@ async function snorSend(): Promise<void> {  const text = snorInputEl?.value.trim
     snorFailed(err);
     return;
   }
+  const sessions = snorSessions();
   const terminal = currentSnorContext();
-  const context = [terminal.text, read.context].filter(Boolean).join("\n\n");
-  const source = read.source || (terminal.text ? "terminal" : "");
+  const context = [sessions.text, terminal.text, read.context].filter(Boolean).join("\n\n");
+  const source =
+    read.source ||
+    [sessions.chips[0], terminal.text ? "terminal" : ""].filter(Boolean).join(" + ");
   const conversation = snorConversation();
   conversation.push({
     role: "user",
@@ -2236,6 +2281,7 @@ async function snorSend(): Promise<void> {  const text = snorInputEl?.value.trim
   if (snorInputEl) snorInputEl.value = "";
   renderSnor();
   try {
+    await loadSnorPrompt();
     if (snorStatus.state !== "ready") {
       applySnorStatus(
         await invoke<SnorEngineStatus>("snor_start", {
@@ -2251,7 +2297,7 @@ async function snorSend(): Promise<void> {  const text = snorInputEl?.value.trim
         role: turn.role,
         content: turn.role === "user" ? snorPrompt(turn.text, turn.context ?? "") : turn.text,
       })),
-      system: cfg.snor.systemPrompt,
+      system: snorPromptText,
       temperature: cfg.snor.temperature,
     };
     await invoke("snor_send", { request });
@@ -2275,7 +2321,7 @@ function snorFailed(err: unknown): void {
 
 function snorClear(): void {
   snorActive = null;
-  snorConversations.set(store.currentWorkspace()?.id ?? "none", []);
+  snorConversations.set(SNOR_CONVERSATION, []);
   renderSnor();
   scheduleSnorSave();
 }
@@ -2344,7 +2390,12 @@ function mountSnor(body: HTMLElement): void {
       return;
     }
     snorPreviewBtn.textContent = "loading…";
-    const parts = [currentSnorContext().text];
+    await loadSnorPrompt();
+    const parts = [
+      `System prompt (${snorPromptPath || "built-in"}):\n${snorPromptText || "(empty)"}`,
+      snorSessions().text,
+      currentSnorContext().text,
+    ];
     try {
       const read = await resolveSnorRead(snorInputEl?.value.trim() ?? "");
       if (read.context) parts.push(read.context);
@@ -2417,12 +2468,14 @@ function renderSnor(): void {
     snorChipsEl.textContent = "";
     const ws = store.currentWorkspace();
     const tab = ws?.tabs[ws.active];
-    const chips = buildSnorContext({
-      tabTitle: tab?.title,
-      cwd: tab?.cwd,
-      scrollback: [],
-      maxLines: 0,
-    }).chips;
+    const chips = snorSessions().chips.concat(
+      buildSnorContext({
+        tabTitle: tab?.title,
+        cwd: tab?.cwd,
+        scrollback: [],
+        maxLines: 0,
+      }).chips,
+    );
     if (cfg.snor.contextLines > 0) chips.push(`up to ${cfg.snor.contextLines} scrollback lines`);
     snorChipsEl.append(el("span", "snor-chips-label", "context:"));
     if (chips.length === 0) snorChipsEl.append(el("span", "snor-chip", "none"));
@@ -2906,6 +2959,31 @@ snorBrowseBtn.addEventListener("click", async () => {
 const snorModelRow = document.createElement("div");
 snorModelRow.className = "settings-inline";
 snorModelRow.append(optSnorModel, snorBrowseBtn);
+const snorPromptHint = document.createElement("div");
+snorPromptHint.className = "snor-hint";
+snorPromptHint.textContent = "snor-system.md in the muis config directory";
+const snorPromptOpen = document.createElement("button");
+snorPromptOpen.type = "button";
+snorPromptOpen.textContent = "Open prompt file";
+snorPromptOpen.title = "Open the system prompt in the docked pane";
+snorPromptOpen.addEventListener("click", () => void openSnorPromptFile());
+const snorPromptRow = document.createElement("div");
+snorPromptRow.className = "settings-inline";
+snorPromptRow.append(snorPromptHint, snorPromptOpen);
+
+/** Show the editable prompt in the pane; reading it seeds the file first. */
+async function openSnorPromptFile(): Promise<void> {
+  if (!IN_TAURI) return;
+  await loadSnorPrompt();
+  closeSettings();
+  try {
+    const url = await shellCall<string>("view_file", { path: snorPromptPath });
+    if (!openPreview(url)) window.alert(`Cannot open ${snorPromptPath} in the pane`);
+  } catch (e) {
+    window.alert(`Cannot open ${snorPromptPath}: ${String(e)}`);
+  }
+}
+
 const optSnorServer = document.createElement("input");
 optSnorServer.type = "text";
 optSnorServer.placeholder = "llama-server (from PATH)";
@@ -3082,6 +3160,7 @@ settingsBody.append(
     settingsBlock("Visible segments", segBox),
   ]),
   settingsSection("Snor (local assistant)", [
+    settingsRow("System prompt", snorPromptRow),
     settingsRow("Model (.gguf)", snorModelRow),
     settingsBlock("Model catalog", snorModelsBox),
     settingsRow("llama-server", optSnorServer),
@@ -3103,6 +3182,7 @@ function openSettings(): void {
   optCursorStyle.value = cfg.cursorStyle;
   optCursorBlink.checked = cfg.cursorBlink;
   optBell.value = cfg.bell;
+  snorPromptHint.textContent = snorPromptPath || "snor-system.md (created on first use)";
   optSnorModel.value = cfg.snor.modelPath ?? "";
   optSnorServer.value = cfg.snor.serverPath ?? "";
   optSnorContext.value = cfg.snor.contextSize.toString();
@@ -4481,6 +4561,8 @@ async function init(): Promise<void> {
     }
     // Saved Snor conversations are state; a corrupt file starts empty.
     await loadSnorHistory();
+    // The system prompt is a config file; reading it seeds it if missing.
+    await loadSnorPrompt();
     // Restore where we left off. A corrupt file starts fresh, never broken.
     try {
       const saved = await shellCall<string>("sessions_load");
