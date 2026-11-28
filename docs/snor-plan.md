@@ -535,6 +535,30 @@ be visible in the transcript with the exact verb and arguments before it
 runs. Approvals, an allowlist and per-call budgets are requirements, not
 polish: the model reads untrusted terminal output and files.
 
+### First action slice (next PR)
+
+No tool protocol and no function calling: any GGUF can emit text. The
+reply may contain **one** action block, which the panel parses and turns
+into an approval card; nothing runs without a click.
+
+```json
+{"do": "tab",   "session": "skemer", "cwd": "/home/x/Projects/skemer"}
+{"do": "focus", "tab": "t3"}
+{"do": "send",  "tab": "t3", "text": "check https://example.com and report"}
+```
+
+Rules for that slice:
+
+- `send` targets only tabs whose agents muis detected (opencode, codex,
+  claude); a bare shell tab is refused. The card shows the exact text.
+- One action per reply; a second block is dropped. No "always allow".
+- Run goes through the same UI ops as `muis-ctl ui` (`new-tab`, `focus`,
+  the pty write), and the outcome is appended to the transcript as
+  context for the next turn.
+- The system prompt says what it may propose, not what it did; the model
+  must never claim an action ran.
+- Every refusal is visible: wrong tab, missing session, unknown verb.
+
 If Snor must act on files or run arbitrary commands, prefer
 reintroducing ACP and reusing a shared agent surface over building a
 parallel tool UI.
