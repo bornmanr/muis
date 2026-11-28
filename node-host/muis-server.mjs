@@ -33,12 +33,19 @@ const USE = "node muis-server.mjs (no compiled binary)";
 
 /* ------------------------------- options ------------------------------- */
 
+/** A published package ships `dist` next to this script; a checkout does not. */
+function defaultRoot() {
+  const packed = path.join(HERE, "dist");
+  if (existsSync(path.join(packed, "index.html"))) return packed;
+  return path.resolve(HERE, "..", "src-ui", "dist");
+}
+
 function parseArgs(argv) {
   const options = {
     port: 0,
     open: true,
     testmode: false,
-    root: path.resolve(HERE, "..", "src-ui", "dist"),
+    root: defaultRoot(),
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -195,7 +202,10 @@ function base64(bytes) {
 
 /* ------------------------------- opencode ------------------------------ */
 
-const PLUGIN_SRC = path.resolve(HERE, "..", "crates", "muis-shell", "opencode-plugin");
+const PLUGIN_LOCAL = path.join(HERE, "opencode-plugin");
+const PLUGIN_SRC = existsSync(PLUGIN_LOCAL)
+  ? PLUGIN_LOCAL
+  : path.resolve(HERE, "..", "crates", "muis-shell", "opencode-plugin");
 
 function opencodeConfigBase() {
   if (process.env.XDG_CONFIG_HOME) return process.env.XDG_CONFIG_HOME;

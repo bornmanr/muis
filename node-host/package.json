@@ -1,15 +1,51 @@
 {
-  "name": "muis-node-host",
-  "private": true,
+  "name": "muis-cli",
   "version": "0.1.0",
+  "description": "muis terminal emulator: a browser host for agent terminals, with no compiled binary",
   "type": "module",
-  "description": "Browser host for muis that runs on node.exe, for machines that refuse to start compiled binaries",
+  "bin": {
+    "muis": "launch.mjs"
+  },
+  "files": [
+    "launch.mjs",
+    "muis-server.mjs",
+    "dist",
+    "opencode-plugin"
+  ],
   "scripts": {
-    "start": "node muis-server.mjs",
-    "test": "node --test"
+    "start": "node launch.mjs",
+    "test": "node --test",
+    "prepack": "node scripts/pack.mjs",
+    "postpack": "node scripts/pack.mjs --clean"
   },
   "dependencies": {
     "node-pty": "^1.1.0",
     "ws": "^8.18.3"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "allowScripts": {
+    "node-pty@1.1.0": true
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/bornmanr/muis.git",
+    "directory": "node-host"
+  },
+  "homepage": "https://github.com/bornmanr/muis",
+  "bugs": {
+    "url": "https://github.com/bornmanr/muis/issues"
+  },
+  "keywords": [
+    "terminal",
+    "pty",
+    "opencode",
+    "codex",
+    "agents"
+  ],
+  "publishConfig": {
+    "access": "public"
   }
 }
