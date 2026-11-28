@@ -317,8 +317,11 @@ mod tests {
     }
 
     fn try_get(port: u16, target: &str) -> std::io::Result<(String, String)> {
-        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        write!(stream, "GET {target} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
+        // Rejections close the connection early, so the write can fail with
+        // EPIPE or ECONNRESET before the status line is read. Report it as an
+        // error so `get` retries instead of panicking the test.
+        write!(stream, "GET {target} HTTP/1.1\r\nHost: x\r\n\r\n")?;
         let mut reader = BufReader::new(stream);
         let mut status = String::new();
         reader.read_line(&mut status)?;
