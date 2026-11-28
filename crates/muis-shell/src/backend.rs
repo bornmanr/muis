@@ -168,6 +168,7 @@ impl DaemonClient {
         let session = match request {
             Request::Spawn { session } | Request::Send { session, .. } => Some(session.clone()),
             Request::Stop { session } => Some(session.clone()),
+            Request::SetHistory { session, .. } => Some(session.clone()),
             Request::Status
             | Request::Hello { .. }
             | Request::Ui { .. }

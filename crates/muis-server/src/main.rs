@@ -26,6 +26,7 @@ mod serve;
 mod store;
 
 use std::net::Ipv4Addr;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::json;
@@ -36,13 +37,31 @@ const AGENT_ARG: &str = "--muis-agent";
 
 const USAGE: &str = "\
 usage: muis-server [--port N] [--host ADDR] [--no-open] [--testmode]
+                   [--daemon PATH | --no-daemon]
 
 Serves the muis terminal UI to a browser on loopback and owns the ptys.
   --port N     listen port (default: ask the OS, so two copies never clash)
   --host ADDR  bind address (default 127.0.0.1; loopback only is supported)
   --no-open    do not launch a browser
   --testmode   fresh sessions, nothing persisted, separate notify socket
+  --daemon P   attach to the muis-daemon at socket P
+  --no-daemon  keep one worker pool per browser tab (pre-daemon behaviour)
 ";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DaemonChoice {
+    /// Use `MUIS_DAEMON_SOCKET` or the default daemon socket; fall back to a
+    /// local pool when nothing is listening.
+    Auto,
+    Off,
+    Path(PathBuf),
+}
+
+impl Default for DaemonChoice {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Options {
@@ -50,6 +69,7 @@ struct Options {
     port: u16,
     open_browser: bool,
     test_mode: bool,
+    daemon: DaemonChoice,
 }
 
 impl Default for Options {
@@ -59,6 +79,7 @@ impl Default for Options {
             port: 0,
             open_browser: true,
             test_mode: false,
+            daemon: DaemonChoice::Auto,
         }
     }
 }
@@ -81,6 +102,8 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--host" => options.host = value("--host")?,
             "--no-open" => options.open_browser = false,
             "--testmode" => options.test_mode = true,
+            "--daemon" => options.daemon = DaemonChoice::Path(PathBuf::from(value("--daemon")?)),
+            "--no-daemon" => options.daemon = DaemonChoice::Off,
             "-h" | "--help" => return Err(USAGE.to_string()),
             other => return Err(format!("unknown argument: {other}\n\n{USAGE}")),
         }
@@ -133,6 +156,27 @@ async fn start(options: Options, token: Arc<String>, socket: String) -> Result<(
     let worker = pool::WorkerLaunch::self_exe(vec![WORKER_ARG.to_string()])
         .ok_or("cannot locate this executable")?;
 
+    // Test mode must never attach to a developer's live daemon; a normal run
+    // follows the same socket the native window uses.
+    let daemon = if options.test_mode {
+        None
+    } else {
+        match &options.daemon {
+            DaemonChoice::Off => None,
+            DaemonChoice::Path(path) => Some(path.clone()),
+            DaemonChoice::Auto => std::env::var_os("MUIS_DAEMON_SOCKET")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| Some(muis_daemon::default_socket())),
+        }
+    };
+    if let Some(path) = &daemon {
+        log::info!(
+            "will attach browser tabs to muis-daemon at {}",
+            path.display()
+        );
+    }
+
     // CLI notifications (`muis-notify`, `muis-agent`, the opencode plugin)
     // arrive on the per-user socket and fan out to every open browser tab.
     let (events, _) = tokio::sync::broadcast::channel::<String>(256);
@@ -164,6 +208,7 @@ async fn start(options: Options, token: Arc<String>, socket: String) -> Result<(
         test_mode: options.test_mode,
         port,
         socket: socket.clone(),
+        daemon,
     };
 
     let url = format!("http://127.0.0.1:{port}/?t={token}");
@@ -232,6 +277,22 @@ mod tests {
         assert_eq!(options.port, 9123);
         assert!(!options.open_browser);
         assert!(options.test_mode);
+    }
+
+    #[test]
+    fn daemon_flags_select_attach_or_local() {
+        assert_eq!(parse_args(&args(&[])).unwrap().daemon, DaemonChoice::Auto);
+        assert_eq!(
+            parse_args(&args(&["--no-daemon"])).unwrap().daemon,
+            DaemonChoice::Off
+        );
+        assert_eq!(
+            parse_args(&args(&["--daemon", "/tmp/muis.sock"]))
+                .unwrap()
+                .daemon,
+            DaemonChoice::Path(PathBuf::from("/tmp/muis.sock"))
+        );
+        assert!(parse_args(&args(&["--daemon"])).is_err());
     }
 
     #[test]

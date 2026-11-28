@@ -56,6 +56,19 @@ before(async () => {
   );
   fs.writeFileSync(path.join(dist, "assets", "app.js"), "console.log(1)");
 
+  const rollout = path.join(home, "codex", "sessions", "2026", "01", "01");
+  fs.mkdirSync(rollout, { recursive: true });
+  fs.writeFileSync(
+    path.join(rollout, "rollout-2026-01-01T00-00-00-01a120a6-e4a2-7440-ac83-f3bbbc58f4fa.jsonl"),
+    `${JSON.stringify({
+      type: "session_meta",
+      payload: {
+        id: "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa",
+        cwd: "/home/user/project",
+      },
+    })}\n`,
+  );
+
   child = spawn(
     process.execPath,
     [path.join(HERE, "muis-server.mjs"), "--no-open", "--testmode", "--port", "0", "--root", dist],
@@ -64,6 +77,7 @@ before(async () => {
         ...process.env,
         MUIS_HOME: home,
         MUIS_SOCKET_NAME: SOCKET_NAME,
+        CODEX_HOME: path.join(home, "codex"),
       },
       stdio: ["ignore", "pipe", "pipe"],
     },
@@ -117,6 +131,15 @@ test("rejects an unknown command", async () => {
   assert.equal(status, 500);
 });
 
+test("lists codex rollouts for resume", async () => {
+  const { status, body } = await http("POST", `/rpc/codex_sessions?t=${token}`, "{}");
+  assert.equal(status, 200);
+  const sessions = JSON.parse(body);
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].id, "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa");
+  assert.equal(sessions[0].directory, "/home/user/project");
+});
+
 test("test mode persists nothing", async () => {
   const saved = await http(
     "POST",
@@ -125,6 +148,129 @@ test("test mode persists nothing", async () => {
   );
   assert.equal(saved.status, 200);
   assert.equal(fs.existsSync(path.join(home, "state", "sessions.json")), false);
+});
+
+test("attaches to a daemon and detaches without stopping", { skip: !UNIX }, async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muis-node-daemon-"));
+  const socketPath = path.join(dir, "daemon.sock");
+  const requests = [];
+  let stops = 0;
+  const marker = "daemon-attach-ok\n";
+  const daemon = net.createServer((connection) => {
+    connection.setEncoding("utf8");
+    let buffer = "";
+    connection.on("data", (chunk) => {
+      buffer += chunk;
+      let cut;
+      while ((cut = buffer.indexOf("\n")) >= 0) {
+        const line = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 1);
+        if (!line.trim()) continue;
+        const request = JSON.parse(line);
+        requests.push(request.type);
+        if (request.type === "hello") {
+          connection.write(JSON.stringify({ type: "hello", role: request.role }) + "\n");
+        } else if (request.type === "spawn") {
+          connection.write(
+            JSON.stringify({
+              type: "event",
+              session_id: request.session,
+              frame: {
+                type: "output",
+                pty_id: "t1",
+                data_b64: Buffer.from(marker).toString("base64"),
+              },
+            }) + "\n",
+          );
+        } else if (request.type === "stop") {
+          stops += 1;
+        }
+      }
+    });
+    connection.on("error", () => {});
+  });
+  await new Promise((resolve) => daemon.listen(socketPath, resolve));
+
+  const dist = path.join(dir, "dist");
+  fs.mkdirSync(dist, { recursive: true });
+  fs.writeFileSync(path.join(dist, "index.html"), "<!doctype html><html></html>");
+
+  const host = spawn(
+    process.execPath,
+    [
+      path.join(HERE, "muis-server.mjs"),
+      "--no-open",
+      "--port",
+      "0",
+      "--root",
+      dist,
+      "--daemon",
+      socketPath,
+    ],
+    {
+      env: {
+        ...process.env,
+        MUIS_HOME: dir,
+        MUIS_SOCKET_NAME: `${SOCKET_NAME}-daemon-${process.pid}`,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const banner = await new Promise((resolve, reject) => {
+    let output = "";
+    const timer = setTimeout(() => reject(new Error(`no banner: ${output}`)), 20000);
+    host.stdout.on("data", (chunk) => {
+      output += chunk;
+      const match = output.match(/muis serve: http:\/\/127\.0\.0\.1:(\d+)\/\?t=([0-9a-f]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve({ port: Number(match[1]), token: match[2] });
+      }
+    });
+    host.on("exit", (code) => reject(new Error(`host exited ${code}: ${output}`)));
+  });
+
+  const readMarker = (ws) =>
+    new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("no daemon replay")), 10000);
+      let seen = "";
+      ws.on("message", (data) => {
+        const frame = JSON.parse(String(data));
+        if (frame.frame?.data_b64) {
+          seen += Buffer.from(frame.frame.data_b64, "base64").toString("utf8");
+          if (seen.includes(marker.trim())) {
+            clearTimeout(timer);
+            resolve(seen);
+          }
+        }
+      });
+    });
+
+  const url = `ws://127.0.0.1:${banner.port}/ws?t=${banner.token}`;
+  const first = new WebSocket(url);
+  await new Promise((resolve) => first.on("open", resolve));
+  const replayed = readMarker(first);
+  first.send(JSON.stringify({ op: "spawn", session_id: "s1" }));
+  assert.ok((await replayed).includes(marker.trim()));
+
+  first.close();
+  await new Promise((resolve) => first.on("close", resolve));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  assert.equal(stops, 0, "closing the tab must detach, not stop the worker");
+  assert.ok(requests.includes("spawn"));
+  assert.ok(!requests.includes("stop"));
+
+  const second = new WebSocket(url);
+  await new Promise((resolve) => second.on("open", resolve));
+  const replayedAgain = readMarker(second);
+  second.send(JSON.stringify({ op: "spawn", session_id: "s1" }));
+  assert.ok((await replayedAgain).includes(marker.trim()));
+  second.close();
+
+  host.kill();
+  await new Promise((resolve) => daemon.close(resolve));
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("runs a real shell over the websocket", { skip: !UNIX }, async () => {
@@ -193,6 +339,7 @@ test("the notify CLI reaches the open tab", { skip: !UNIX }, async () => {
   }
   assert.ok(fs.existsSync(pipe), `notify socket: ${pipe}`);
 
+  const thread = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
   const exitCode = await new Promise((resolve) => {
     const cli = spawn(
       process.execPath,
@@ -206,7 +353,11 @@ test("the notify CLI reaches the open tab", { skip: !UNIX }, async () => {
         "--socket",
         name,
         // Codex appends its event payload as a positional argument.
-        JSON.stringify({ type: "agent-turn-complete" }),
+        JSON.stringify({
+          type: "agent-turn-complete",
+          "thread-id": thread,
+          cwd: home,
+        }),
       ],
       { stdio: "ignore" },
     );
@@ -214,12 +365,23 @@ test("the notify CLI reaches the open tab", { skip: !UNIX }, async () => {
   });
   assert.equal(exitCode, 0);
 
-  for (let i = 0; i < 100 && !received.some((frame) => frame.event === "muis-notify"); i++) {
+  const wants = ["muis-notify", "muis-agent-session"];
+  for (
+    let i = 0;
+    i < 100 && !wants.every((event) => received.some((frame) => frame.event === event));
+    i++
+  ) {
     await new Promise((resolve) => setTimeout(resolve, 20));
   }
   const notify = received.find((frame) => frame.event === "muis-notify");
   assert.ok(notify, `no notification frame: ${JSON.stringify(received)}`);
   assert.equal(notify.payload.body, "done");
   assert.equal(notify.payload.title, "Build");
+
+  const agent = received.find((frame) => frame.event === "muis-agent-session");
+  assert.ok(agent, `no agent-session frame: ${JSON.stringify(received)}`);
+  assert.equal(agent.payload.agent, "codex");
+  assert.equal(agent.payload.session, thread);
+  assert.equal(agent.payload.directory, home);
   socket.close();
 });

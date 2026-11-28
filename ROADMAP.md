@@ -62,24 +62,39 @@ Legend: `[x]` settled+locked · `[~]` decided, needs test · `[ ]` open.
 
 ## Queue (agreed, in order)
 
-- [ ] D12b: daemon forwards UI verbs (`new-tab`, `focus`, `capture`, `inbox`)
+- [x] D12b: daemon forwards UI verbs (`new-tab`, `focus`, `capture`, `inbox`)
       to the attached window and correlates the reply by id.
 - [x] D13: `muis mcp` mapping capture/focus/view/open_url onto the same verbs.
 - [~] D10 retired: the pane is an iframe, so the same-origin policy forbids
       scripting it (a dev server on another port is another origin). Use
       Playwright or chrome-devtools MCP for browser automation instead; a
       CDP-driven pane would be a separate project.
-- [ ] P2 tail: replay buffered output on attach, then scrollback to disk with
-      retention and cross-session search (needs the P2 hand test first).
+- [x] P2 tail: replay buffered output on attach, then scrollback to disk with
+      retention and cross-session search.
+- [x] Browser hosts attach to `muis-daemon`; closing a tab detaches. A
+      `?spectate=1` attachment is read-only.
 - [x] Auto-release: `auto-release` runs at 12:00 Africa/Johannesburg
       (10:00 UTC) and, when main has commits since the last tag and main CI is
       green, opens one `chore: release vX.Y.Z` pull request that bumps
-      `crates/muis-shell/tauri.conf.json`. `tag-release` then dispatches the
-      release workflow once main is green, because a tag pushed with
-      `GITHUB_TOKEN` would not start one. Veldmuis's own release watch picks
-      the signed release up afterwards.
-- [ ] P4: shell-integration installer, documented config + theme packs,
+      `crates/muis-shell/tauri.conf.json`. A branch left behind by a failed
+      PR step is reused once its version matches. `tag-release` then
+      dispatches the release workflow once main is green, because a tag pushed
+      with `GITHUB_TOKEN` would not start one. Veldmuis's own release watch
+      picks the signed release up afterwards.
+- [x] P4: shell-integration installer, documented config + theme packs,
       worktree-per-tab, task launcher, memory conventions.
+
+## After this pass
+
+- Native second-window read-only spectator (the browser spectator exists).
+- Browser pane is one shared dock across sessions; whether pages should be
+  per-session is an open decision (the pane remembers one URL per session, but
+  the dock/frame itself is shared).
+- Multiple browser-pane pages (D11 verdict deferred tabs; one page per session
+  is the current contract).
+- D33 `--capture` and D16 command blocks stay deferred with D16.
+- Workspace templates (the optional half of D30).
+- App⇄tab handoff (D35) still needs `muis-server` in the release tarball.
 
 ## To build (in suggested order)
 

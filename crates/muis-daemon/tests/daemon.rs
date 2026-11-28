@@ -408,6 +408,89 @@ fn output_is_saved_to_the_history_directory() {
     }
 }
 
+/// `SetHistory` stops and resumes capture for one session only.
+#[test]
+fn history_can_be_toggled_per_session() {
+    let daemon = start_daemon_with(
+        "#!/bin/sh\nwhile IFS= read -r _line; do \
+         printf '{\"type\":\"output\",\"pty_id\":\"p1\",\"data_b64\":\"aGVsbG8K\"}\n'; done\n",
+    );
+    let (mut reader, mut stream) = connect(&daemon.socket);
+    send(
+        &mut stream,
+        &Request::Spawn {
+            session: "s1".into(),
+        },
+    );
+    send(
+        &mut stream,
+        &Request::Send {
+            session: "s1".into(),
+            line: r#"{"type":"write","pty_id":"p1","data_b64":""}"#.into(),
+        },
+    );
+    assert!(matches!(read_reply(&mut reader), Reply::Event { .. }));
+    let path = daemon.dir.join("history").join("s1.log");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(&path)
+        .map(|t| t.contains("hello"))
+        .unwrap_or(false)
+    {
+        assert!(
+            Instant::now() < deadline,
+            "history never got the first output"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    send(
+        &mut stream,
+        &Request::SetHistory {
+            session: "s1".into(),
+            enabled: false,
+        },
+    );
+    muis_daemon::history::clear(daemon.dir.join("history").as_path()).unwrap();
+    send(
+        &mut stream,
+        &Request::Send {
+            session: "s1".into(),
+            line: r#"{"type":"write","pty_id":"p1","data_b64":""}"#.into(),
+        },
+    );
+    assert!(matches!(read_reply(&mut reader), Reply::Event { .. }));
+    std::thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "",
+        "disabled history must not write"
+    );
+
+    send(
+        &mut stream,
+        &Request::SetHistory {
+            session: "s1".into(),
+            enabled: true,
+        },
+    );
+    send(
+        &mut stream,
+        &Request::Send {
+            session: "s1".into(),
+            line: r#"{"type":"write","pty_id":"p1","data_b64":""}"#.into(),
+        },
+    );
+    assert!(matches!(read_reply(&mut reader), Reply::Event { .. }));
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !std::fs::read_to_string(&path)
+        .map(|t| t.contains("hello"))
+        .unwrap_or(false)
+    {
+        assert!(Instant::now() < deadline, "history did not resume");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// Two windows can share the daemon; the newest one answers, so opening a
 /// second window does not leave the first one receiving requests forever.
 #[test]

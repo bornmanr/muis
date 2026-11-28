@@ -19,6 +19,10 @@ const injected = (window as unknown as { __MUIS_SERVE__?: ServeInfo }).__MUIS_SE
 /** True when the bundle was served by muis-server rather than by Tauri. */
 export const IS_SERVE = typeof injected?.token === "string" && injected.token.length > 0;
 
+/** `?spectate=1` attaches read-only; the server drops writes and the UI says so. */
+export const SPECTATE =
+  IS_SERVE && new URLSearchParams(window.location.search).get("spectate") === "1";
+
 function token(): string {
   return injected?.token ?? "";
 }
@@ -84,6 +88,7 @@ export class WsTransport implements Transport {
     const url = new URL("/ws", window.location.origin);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     url.searchParams.set("t", token());
+    if (SPECTATE) url.searchParams.set("spectate", "1");
     const socket = new WebSocket(url);
     this.socket = socket;
 

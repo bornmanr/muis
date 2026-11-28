@@ -169,6 +169,32 @@ mod imp {
                 }
             }),
             json!({
+                "name": "muis_new_agent_tab",
+                "description": "Open a tab that starts opencode on a task prompt.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "task": { "type": "string", "description": "The task text." } },
+                    "required": ["task"]
+                }
+            }),
+            json!({
+                "name": "muis_new_worktree",
+                "description": "Open a tab in a new git worktree and feature branch.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "name": { "type": "string", "description": "Worktree name; becomes feature/<slug>." } },
+                    "required": ["name"]
+                }
+            }),
+            json!({
+                "name": "muis_ports",
+                "description": "List TCP ports listening under a tab's directory, to check whether a dev server actually started.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": { "tab": { "type": "string", "description": "Tab id from muis_ls; defaults to the active tab." } }
+                }
+            }),
+            json!({
                 "name": "muis_view",
                 "description": "Render a local file (image, PDF, markdown, diff) in muis's viewer pane.",
                 "inputSchema": {
@@ -197,6 +223,8 @@ mod imp {
             "muis_ports" => "ports",
             "muis_focus" => "focus",
             "muis_new_tab" => "new-tab",
+            "muis_new_agent_tab" => "new-agent-tab",
+            "muis_new_worktree" => "new-worktree",
             "muis_view" => "view",
             "muis_open_url" => "open-url",
             _ => "ls",
@@ -288,6 +316,9 @@ mod imp {
                 "muis_ls",
                 "muis_focus",
                 "muis_new_tab",
+                "muis_new_agent_tab",
+                "muis_new_worktree",
+                "muis_ports",
                 "muis_view",
                 "muis_open_url",
             ] {

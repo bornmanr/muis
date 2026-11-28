@@ -4,12 +4,12 @@ muis is the terminal emulator for Veldmuis: Rust backend, xterm.js
 frontend, Tauri native window. It ships as the Veldmuis Arch system package
 (the default).
 
-The only packaged artifact is the Veldmuis Linux tarball. Windows has no
-installer and no packaged binary: it runs from source in browser mode, either
-on Node (`npm start`, no build step) or, where policy allows compiled
-binaries, via the Rust host (`muis-server`). Flatpak, AppImage, and AUR builds
-were removed to keep the pipeline focused; see `docs/deferred.md` before
-restoring any of them.
+The packaged artifacts are the Veldmuis Linux tarball and the `muis-cli` npm
+package. Windows has no installer and no packaged binary: it runs in browser
+mode from the npm package (no checkout, no build step) or from source, either
+on Node (`npm start`) or, where policy allows compiled binaries, via the Rust
+host (`muis-server`). Flatpak, AppImage, and AUR builds were removed to keep
+the pipeline focused; see `docs/deferred.md` before restoring any of them.
 
 Chrome follows `../wezterm-web/index.html` (Breeze titlebar, sessions
 sidebar, tabbar, statusbar). `design/mock.html` is superseded. VT
@@ -68,13 +68,22 @@ npm run build --prefix src-ui   # Rust host: bundle is embedded at compile time
 cargo run -p muis-server        # prints and opens http://127.0.0.1:<port>/?t=<token>
 ```
 
-It writes the same config and session files as the native window, so a
-session restored in one mode opens in the other. Flags: `--port N`,
-`--no-open`, `--testmode`. Set `MUIS_HOME` (or, on Windows, drop a
-`muis.portable` file next to the binary) to keep every path in one folder.
-Differences from the native window: the folder picker is served by the
-backend, notifications use the browser's Notification API, there is no
-custom titlebar, and the tab is the window — closing it ends its ptys.
+It writes the same config and session files as the native window, and both
+hosts attach to a running `muis-daemon` by default, so a session restored in
+one mode opens in the other and closing a browser tab only detaches. Flags:
+`--port N`, `--no-open`, `--testmode`, `--daemon PATH`, `--no-daemon`. Set
+`MUIS_HOME` (or, on Windows, drop a `muis.portable` file next to the binary) to
+keep every path in one folder; `MUIS_DAEMON_SOCKET` overrides the socket.
+
+Open `/?t=<token>&spectate=1` for a read-only attachment: the tab shows a
+`read-only` badge, and the host drops every write, resize and stop frame. The
+remaining differences from the native window are the folder picker (served by
+the backend), browser notifications, no custom titlebar, and no global
+shortcut. A `manifest.webmanifest` is served so the page can install as a PWA
+where the browser supports it. Closing the browser tab detaches; the workers
+stay with the daemon. With no daemon listening (or `--no-daemon`), the
+pre-daemon behaviour remains: each tab owns its pool and closing it ends its
+ptys. Windows always takes that local path.
 
 ## Windows
 
@@ -90,7 +99,26 @@ Start with the Node host on a managed machine: the only executable it starts is
 `node.exe`, which is installed and allowed, while a Rust build has to *start*
 the binaries it just produced.
 
-### Node host
+### npm package
+
+The npm package carries the built frontend and the opencode plugin, so there
+is nothing to clone or build:
+
+```powershell
+npm install -g muis-cli
+muis
+```
+
+This is the most stable managed-machine path: a stable `muis` command, no
+`muis.cmd`, no per-checkout `node_modules`, and no frontend build on launch.
+State, config, and logs stay in `%APPDATA%\muis` and `%LOCALAPPDATA%\muis`, so
+the npm package and a source checkout share the same sessions.
+
+npm 12 blocks dependency install scripts by default. Windows and macOS are
+unaffected because `node-pty` ships prebuilds; on Linux install with
+`npm install -g --allow-scripts=node-pty muis-cli`.
+
+### Node host from source
 
 ```powershell
 git clone https://github.com/bornmanr/muis
@@ -119,7 +147,14 @@ notify = ["node", "C:\\Repos\\muis\\node-host\\muis-server.mjs", "--muis-notify"
 ```
 
 Use `node` plus the script path, not `muis-notify.cmd`: Codex starts the hook
-itself, without a shell, and Windows cannot start a `.cmd` that way.
+itself, without a shell, and Windows cannot start a `.cmd` that way. For an
+npm install, run `muis --notify-command` and paste its output into
+`notify`; it prints the current absolute script path.
+
+The hook also carries Codex's `thread-id`, so a tab that ran Codex resumes
+that exact chat with `codex resume <id>` after muis restarts. Tabs that never
+finished a turn fall back to the newest rollout in the same folder. opencode
+tabs keep resuming through the TUI plugin.
 
 ### Rust host
 
@@ -251,13 +286,16 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
   comes back readable instead of blank.
 - New agent tab: the palette action takes a one-line task, names the tab from
   it, and starts `opencode --prompt '<task>'` once the shell is ready. The task
-  is POSIX single-quoted, so quotes and `$(...)` in it stay data.
+  is POSIX single-quoted, so quotes and `$(...)` in it stay data. The same path
+  is `muis-ctl ui new-agent-tab '{"task":"…"}'` and the `muis_new_agent_tab`
+  MCP tool.
 - New tab in a worktree: the palette action creates `feature/<slug>` at
   `../.worktrees/<repo>-<slug>` (the repository's own convention), then opens
   a tab there. It refuses an existing directory, an existing branch, or a
-  name that slugs to nothing.
-- View a local file: `muis-agent view README.md` (or the command palette's
-  "View file…") renders an image,
+  name that slugs to nothing. Also `muis-ctl ui new-worktree '{"name":"…"}'`
+  and the `muis_new_worktree` MCP tool.
+- View a local file: `muis view README.md`, `muis-agent view README.md`, or
+  the palette's "View file…" renders an image,
   PDF, text, diff or markdown in the docked pane. It is served from a
   loopback-only viewer with a token and an allow-list of the files you asked
   for, and never executes the file it shows.
@@ -269,7 +307,8 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
 - Sessions and tabs are restored on the next launch from
   `$XDG_STATE_HOME/muis/sessions.json` (default `~/.local/share/muis`).
   Settings persist in `~/.config/muis/muis.json`. Tabs that were running
-  opencode reopen with the saved session; plain shells start clean because
+  opencode or codex reopen with the saved session (codex resumes the exact
+  `thread-id` from its `notify` hook); plain shells start clean because
   scrollback is not saved.
 - Tabs track `cd` via OSC 7; fish on Veldmuis needs no setup.
 - Idle agent tabs are parked: after `parkAfterMinutes` (default 30, `0`
@@ -309,13 +348,17 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
 - Browser pane: Ctrl+Shift+B (or the split-window button next to the
   gear) docks an HTML preview to the right of the terminal, and
   Ctrl+Shift+U jumps to its address bar; × closes it. Drag the left edge
-  to resize, double-click it to reset. Escape in the address bar reverts
-  to the loaded page and puts the keyboard back in the terminal. Agents
-  open the pane with `muis-agent open http://localhost:5173`; opencode
-  exposes the same call as the `muis_open_url` tool, so a coding turn can
-  show its own dev server or generated page without leaving muis. Pages
+  to resize, double-click it to reset. Back/forward step the pane's own URL
+  history (the framed page's history is cross-origin and unreadable);
+  `{}` toggles the WebView inspector in the native window. Escape in the
+  address bar reverts to the loaded page and puts the keyboard back in the
+  terminal. Agents open the pane with `muis-agent open http://localhost:5173`;
+  opencode exposes the same call as the `muis_open_url` tool, so a coding turn
+  can show its own dev server or generated page without leaving muis. Pages
   that refuse framing get the ↗ button, which hands the URL to the system
-  browser.
+  browser. The pane remembers one URL per session and switches with it.
+- Tab tooltips show the agent and model, git branch, listening ports, and a
+  turn count, fetched on hover so idle tabs do not scan `/proc`.
 
 ## Shell integration
 
@@ -333,7 +376,14 @@ The daemon appends each session's output to `<state>/muis/history/<session>.log`
 (8 MiB per session, one rotated `.log.1`, `--history-bytes 0` disables) so it
 survives both the process and the window. `muis-ctl history <query> [--limit N]`
 searches it case-insensitively, strips ANSI first so colour codes cannot split
-a match, and works with muis closed.
+a match, and works with muis closed. `muis-ctl history --clear` empties the
+files in place (so a running daemon's open handle stays valid), and
+`muis-ctl history off|on <session>` stops or resumes capture for one session.
+
+The daemon also writes `<state>/muis/audit.log` (0600) for every `send`: the
+timestamp, peer uid, connection, session and byte count. Input content is
+deliberately not logged. The socket is `0600` and the daemon rejects a peer
+whose uid differs from its own.
 
 ## Themes
 
@@ -349,17 +399,21 @@ and in the browser hosts alike:
 `accent`, `accent2` and `green` are required `#rrggbb` values; `promptPath` is
 optional and falls back to `green`. An invalid file is skipped with a log line
 rather than hiding the other packs. Packs load before the configured theme is
-applied, so a pack name in `muis.json` works on first paint.
+applied, so a pack name in `muis.json` works on first paint. muis re-reads the
+pack directory and `muis.json` every few seconds, so edits apply without a
+restart; a deleted pack disappears and an open settings dialog is left alone.
 
 ## Releases
 
 `auto-release` runs daily at 12:00 Africa/Johannesburg (10:00 UTC). If `main`
 has commits since the last `v*` tag and main CI is green, it opens a single
 `chore: release vX.Y.Z` pull request that bumps `crates/muis-shell/tauri.conf.json`.
-Merging it is the release trigger: `tag-release` waits for main CI, then
-dispatches the release workflow for that version, which builds, signs and
-publishes the Linux tarball. The release workflow also still accepts a pushed
-`v*` tag, as long as the tag matches `tauri.conf.json`.
+If a previous run pushed the branch but failed before opening the PR, the next
+run reuses that branch once its version matches the proposed one. Merging it
+is the release trigger: `tag-release` waits for main CI, then dispatches the
+release workflow for that version, which builds, signs and publishes the Linux
+tarball. The release workflow also still accepts a pushed `v*` tag, as long as
+the tag matches `tauri.conf.json`.
 
 Veldmuis's `muis-release-watch` proposes its own pin bump from the signed
 release.
@@ -367,8 +421,9 @@ release.
 ## MCP
 
 `muis-mcp` speaks MCP over stdio and exposes the control surface as tools:
-`muis_ls`, `muis_capture`, `muis_focus`, `muis_new_tab`, `muis_view`,
-`muis_open_url`. They go through the same daemon socket and window as
+`muis_ls`, `muis_capture`, `muis_ports`, `muis_focus`, `muis_new_tab`,
+`muis_new_agent_tab`, `muis_new_worktree`, `muis_view`, `muis_open_url`. They
+go through the same daemon socket and window as
 `muis-ctl`, so an agent can only do what the control surface allows; with the
 window closed they answer that no window is attached.
 

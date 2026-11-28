@@ -19,9 +19,15 @@ usage: muis-ctl [--socket PATH] <command>
   stop <session>     kill that session's worker
   send <session> <line>
                      forward one UiToWorker JSON line to that worker
-  ui <op> [json]     ask the attached window: ls, capture, ports, new-tab
+  ui <op> [json]     ask the attached window: ls, capture, ports, new-tab,
+                     new-agent-tab, new-worktree, focus, view, open-url
   history <query> [--limit N] [--dir PATH]
                      search saved scrollback (default 20 hits)
+  history --clear [--dir PATH]
+                     empty saved scrollback without deleting the files
+  history off <session>
+  history on <session>
+                     stop or resume saving that session's output
 
 The socket defaults to the one muis uses ($XDG_RUNTIME_DIR/muis/daemon.sock).";
 
@@ -31,8 +37,13 @@ enum Command {
     Stop(String),
     Send(String, String),
     Ui(String, serde_json::Value),
+    SetHistory {
+        session: String,
+        enabled: bool,
+    },
     History {
         query: String,
+        clear: bool,
         limit: usize,
         dir: Option<PathBuf>,
     },
@@ -42,6 +53,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<(Option<PathBuf>, Co
     let mut socket = None;
     let mut limit = 20usize;
     let mut dir = None;
+    let mut clear = false;
     let mut positional: Vec<String> = Vec::new();
     let mut args = args;
     while let Some(arg) = args.next() {
@@ -55,6 +67,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<(Option<PathBuf>, Co
                     .map_err(|_| "--limit needs a number")?
             }
             "--dir" => dir = Some(PathBuf::from(args.next().ok_or("--dir needs a path")?)),
+            "--clear" => clear = true,
             "-h" | "--help" => return Err(String::new()),
             other if other.starts_with('-') => return Err(format!("unknown argument: {other}")),
             other => positional.push(other.to_string()),
@@ -71,8 +84,33 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<(Option<PathBuf>, Co
             Command::Send(session, line)
         }
         Some("history") => {
-            let query = rest.next().ok_or("history needs a query")?;
-            Command::History { query, limit, dir }
+            let first = rest.next();
+            if clear {
+                if first.is_some() {
+                    return Err("--clear takes no query".into());
+                }
+                Command::History {
+                    query: String::new(),
+                    clear: true,
+                    limit,
+                    dir,
+                }
+            } else {
+                match first.as_deref() {
+                    Some("on") | Some("off") => {
+                        let enabled = first.as_deref() == Some("on");
+                        let session = rest.next().ok_or("history on/off needs a session")?;
+                        Command::SetHistory { session, enabled }
+                    }
+                    Some(query) => Command::History {
+                        query: query.to_string(),
+                        clear: false,
+                        limit,
+                        dir,
+                    },
+                    None => return Err("history needs a query, or --clear".into()),
+                }
+            }
         }
         Some("ui") => {
             let op = rest.next().ok_or("ui needs an op")?;
@@ -114,11 +152,22 @@ fn main() {
 }
 
 fn run(socket: &PathBuf, command: Command) -> Result<(), String> {
-    if let Command::History { query, limit, dir } = &command {
+    if let Command::History {
+        query,
+        clear,
+        limit,
+        dir,
+    } = &command
+    {
         // History is on disk, not on the socket: it works with muis closed.
         let dir = dir
             .clone()
             .unwrap_or_else(|| muis_core::paths::state_dir().join("history"));
+        if *clear {
+            let count = muis_daemon::history::clear(&dir).map_err(|e| e.to_string())?;
+            println!("cleared {count} history file(s) in {}", dir.display());
+            return Ok(());
+        }
         let hits = muis_daemon::history::search(&dir, query, *limit);
         print!("{}", muis_daemon::history::render(&hits));
         return Ok(());
@@ -136,6 +185,10 @@ fn run(socket: &PathBuf, command: Command) -> Result<(), String> {
             session: session.clone(),
             line: line.clone(),
         },
+        Command::SetHistory { session, enabled } => Request::SetHistory {
+            session: session.clone(),
+            enabled: *enabled,
+        },
         Command::Ui(op, args) => Request::Ui {
             id: 1,
             op: op.clone(),
@@ -152,7 +205,7 @@ fn run(socket: &PathBuf, command: Command) -> Result<(), String> {
 
     match &command {
         // Fire-and-forget verbs have no reply to wait for.
-        Command::Stop(_) | Command::Send(..) => Ok(()),
+        Command::Stop(_) | Command::Send(..) | Command::SetHistory { .. } => Ok(()),
         Command::History { .. } => Ok(()),
         Command::Ui(..) => {
             let reply = read_reply(stream)?;
@@ -245,5 +298,28 @@ mod tests {
         assert!(matches!(parse(&["ui", "ls"]).unwrap().1, Command::Ui(op, _) if op == "ls"));
         assert!(parse(&["ui"]).is_err());
         assert!(parse(&["ui", "capture", "{oops"]).is_err());
+    }
+
+    #[test]
+    fn parses_history_clear_and_query() {
+        assert!(matches!(
+            parse(&["history", "--clear"]).unwrap().1,
+            Command::History { clear: true, query, .. } if query.is_empty()
+        ));
+        assert!(matches!(
+            parse(&["history", "clear"]).unwrap().1,
+            Command::History { clear: false, query, .. } if query == "clear"
+        ));
+        assert!(parse(&["history"]).is_err());
+        assert!(parse(&["history", "--clear", "x"]).is_err());
+        assert!(matches!(
+            parse(&["history", "off", "s1"]).unwrap().1,
+            Command::SetHistory { session, enabled: false } if session == "s1"
+        ));
+        assert!(matches!(
+            parse(&["history", "on", "s1"]).unwrap().1,
+            Command::SetHistory { session, enabled: true } if session == "s1"
+        ));
+        assert!(parse(&["history", "off"]).is_err());
     }
 }

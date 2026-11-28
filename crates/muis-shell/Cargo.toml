@@ -9,7 +9,7 @@ name = "muis"
 path = "src/main.rs"
 
 [dependencies]
-tauri = { version = "2", features = [] }
+tauri = { version = "2", features = ["devtools"] }
 tauri-plugin-notification = "2"
 # Same stack the Tauri plugin uses on Linux; we need the action callback so a
 # toast click can focus the tab it came from.
@@ -25,6 +25,7 @@ log = "0.4"
 simplelog = "0.12"
 muis-core = { path = "../muis-core" }
 muis-daemon = { path = "../muis-daemon" }
+muis-agent = { path = "../muis-agent" }
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

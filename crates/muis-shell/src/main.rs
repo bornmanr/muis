@@ -92,6 +92,20 @@ fn worktree_create(cwd: String, name: String) -> Result<String, String> {
         .map(|path| path.display().to_string())
 }
 
+/// Toggle the WebView inspector. The browser pane is cross-origin, so this
+/// inspects the chrome and terminal, not the framed page; `devtools` is
+/// enabled for release builds in Cargo.toml.
+#[tauri::command]
+fn toggle_devtools(window: tauri::WebviewWindow) -> bool {
+    let open = window.is_devtools_open();
+    if open {
+        window.close_devtools();
+    } else {
+        window.open_devtools();
+    }
+    !open
+}
+
 /// Listening TCP ports whose owner lives in (or below) `cwd`. Read-only
 /// `/proc` scraping, used for the tab tooltip and the control surface.
 #[tauri::command]
@@ -462,6 +476,24 @@ fn list_opencode_sessions(cwd: &str) -> Vec<AgentSession> {
         std::thread::sleep(Duration::from_millis(50));
     }
     parse_agent_sessions(&reader.join().unwrap_or_default()).unwrap_or_default()
+}
+
+/// List codex rollouts for resuming a tab that never reported a thread id.
+/// Newest first; bounded by the same cap the browser host uses.
+#[tauri::command]
+async fn codex_sessions() -> Vec<AgentSession> {
+    tauri::async_runtime::spawn_blocking(|| {
+        muis_core::codex::list_sessions(400)
+            .into_iter()
+            .map(|s| AgentSession {
+                id: s.id,
+                title: String::new(),
+                directory: s.directory,
+            })
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
 }
 
 /// Directory opencode loads global plugins from.
@@ -916,6 +948,12 @@ fn shell_integration_cli(mut args: impl Iterator<Item = String>) -> Option<i32> 
 
 fn main() {
     // CLI modes exit before Tauri starts; a normal launch falls through.
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    // `muis view FILE` is the documented viewer entry point; the same code
+    // backs `muis-agent view`, so keep one implementation.
+    if raw.first().map(String::as_str) == Some("view") {
+        std::process::exit(muis_agent::run_with(raw));
+    }
     if let Some(code) = shell_integration_cli(std::env::args().skip(1)) {
         std::process::exit(code);
     }
@@ -950,12 +988,14 @@ fn main() {
             git_branch,
             install_opencode_plugin,
             opencode_sessions,
+            codex_sessions,
             list_subdirs,
             open_url,
             search_history,
             set_taskbar_progress,
             theme_packs,
             list_ports,
+            toggle_devtools,
             worktree_create,
             view_file,
             notify_clickable,

@@ -12,8 +12,8 @@
 //! `kind`.
 //!
 //! ```text
-//! usage: muis-agent session <ses_ID> [--dir DIR] [--todo-done N]
-//!                                [--todo-total N] [--tab ID] [--socket NAME]
+//! usage: muis-agent session <ID> [--dir DIR] [--todo-done N] [--todo-total N]
+//!                             [--tab ID] [--socket NAME]
 //!        muis-agent clear [--tab ID] [--socket NAME]
 //!        muis-agent open <URL> [--session ses_ID] [--tab ID] [--socket NAME]
 //!        muis-agent report <working|blocked|done|idle> [--agent NAME]
@@ -25,7 +25,7 @@ use muis_core::notify::{
 };
 
 const USAGE: &str = "\
-usage: muis-agent session <ses_ID> [--dir DIR] [--todo-done N] [--todo-total N]
+usage: muis-agent session <ID> [--dir DIR] [--todo-done N] [--todo-total N]
                             [--tab ID] [--socket NAME]
        muis-agent clear [--tab ID] [--socket NAME]
        muis-agent open <URL> [--session ses_ID] [--tab ID] [--socket NAME]
@@ -115,7 +115,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     cli.command = Some(match command.as_deref() {
         Some("session") => {
             let id = positional.ok_or("session needs a session id")?;
-            if !notify::valid_session_id(&id) {
+            if !notify::valid_agent_session_id(&id) {
                 return Err(format!("invalid session id: {id}"));
             }
             Command::Session(id)
@@ -132,7 +132,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
                 return Err(format!("open needs an http(s) URL: {url}"));
             }
             if let Some(id) = cli.session.as_deref() {
-                if !notify::valid_session_id(id) {
+                if !notify::valid_agent_session_id(id) {
                     return Err(format!("invalid session id: {id}"));
                 }
             }
@@ -151,7 +151,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
                 ));
             }
             if let Some(id) = cli.session.as_deref() {
-                if !notify::valid_session_id(id) {
+                if !notify::valid_agent_session_id(id) {
                     return Err(format!("invalid session id: {id}"));
                 }
             }

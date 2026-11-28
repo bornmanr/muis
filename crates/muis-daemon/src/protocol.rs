@@ -31,6 +31,9 @@ pub enum Request {
     Send { session: String, line: String },
     /// Kill the session's worker.
     Stop { session: String },
+    /// Turn scrollback capture on or off for one session. The worker keeps
+    /// running; only future output is affected.
+    SetHistory { session: String, enabled: bool },
     /// Ask what the daemon currently holds.
     Status,
     /// A client asking the window to do something the daemon cannot answer

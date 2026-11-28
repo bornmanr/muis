@@ -1,25 +1,67 @@
 /**
- * Resolving a terminal tab to the exact opencode session it should resume.
+ * Resolving a terminal tab to the exact agent session it should resume.
  *
- * The TUI plugin reports the session currently on screen (the only reliable
- * source across `/new` and `/resume`). The server plugin and the terminal
- * title are fallbacks. Everything here is pure so the restore rules stay
- * testable without opencode or Tauri.
+ * opencode reports the session currently on screen through its TUI plugin
+ * (the only reliable source across `/new` and `/resume`); the server plugin
+ * and the terminal title are fallbacks. Codex reports its thread id in the
+ * `notify` payload, and the host lists rollouts for tabs that never finished
+ * a turn. Everything here is pure so the restore rules stay testable without
+ * any agent installed.
  */
 import type { Tab, Workspace } from "./sessions";
 
-/** One opencode session, as listed by `opencode session list --format json`. */
+/** One agent session, as listed by the host for its agent kind. */
 export interface AgentSessionInfo {
   id: string;
   title: string;
   directory: string;
 }
 
-/** Normalize a directory for comparison: trim and drop trailing slashes. */
+/** Agents muis can resume exactly. */
+export type AgentKind = "opencode" | "codex" | "claude";
+
+export function isAgentKind(value: unknown): value is AgentKind {
+  return value === "opencode" || value === "codex" || value === "claude";
+}
+
+/** Codex and Claude use UUID session ids. */
+export function isUuidSessionId(id: string | null | undefined): id is string {
+  return (
+    typeof id === "string" &&
+    /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id)
+  );
+}
+
+/** True when `id` is safe to write into a shell for this agent. */
+export function validSessionIdFor(kind: AgentKind, id: string | null | undefined): id is string {
+  return kind === "opencode" ? validSessionId(id) : isUuidSessionId(id);
+}
+
+/** The agent behind an id when the report predates the kind field. */
+export function inferAgentKind(id: string | null | undefined): AgentKind | null {
+  if (validSessionId(id)) return "opencode";
+  if (isUuidSessionId(id)) return "codex";
+  return null;
+}
+
+/** The agent a tab is resuming, from the stored kind or the id shape. */
+export function agentKindOf(
+  tab: Pick<Tab, "agentKind" | "agentSession">,
+): AgentKind | null {
+  if (isAgentKind(tab.agentKind)) return tab.agentKind;
+  return inferAgentKind(tab.agentSession);
+}
+
+/** Normalize a path for comparison: forward slashes, no trailing slash. */
 export function normalizeDir(p: string | null | undefined): string {
   if (!p) return "";
-  const s = p.trim().replace(/\/+$/, "");
+  const s = p.trim().replace(/\\/g, "/").replace(/\/+$/, "");
   return s || "/";
+}
+
+/** True for `C:/...` and `//server/share` paths. */
+function isWindowsPath(p: string): boolean {
+  return /^[A-Za-z]:\//.test(p) || p.startsWith("//");
 }
 
 /** True when two directories are equal or one contains the other. */
@@ -30,8 +72,11 @@ export function dirsCompatible(
   const x = normalizeDir(a);
   const y = normalizeDir(b);
   if (!x || !y) return false;
-  if (x === y) return true;
-  return x.startsWith(`${y}/`) || y.startsWith(`${x}/`);
+  // Windows paths are case-insensitive; Linux paths are not.
+  const left = isWindowsPath(x) && isWindowsPath(y) ? x.toLowerCase() : x;
+  const right = isWindowsPath(x) && isWindowsPath(y) ? y.toLowerCase() : y;
+  if (left === right) return true;
+  return left.startsWith(`${right}/`) || right.startsWith(`${left}/`);
 }
 
 /** Only ids muis is willing to write into a shell. */
@@ -41,6 +86,7 @@ export function validSessionId(id: string | null | undefined): id is string {
 
 /** Fields a tab gains when it latches a reported agent session. */
 export interface AgentSessionPatch {
+  agentKind: AgentKind;
   agentSession: string;
   agentSessionDir?: string;
 }
@@ -52,17 +98,21 @@ export interface AgentSessionPatch {
  * TUI plugin's route only carries the id, and it is by definition this tab.
  */
 export function latchPatch(
-  tab: Pick<Tab, "agentSession" | "agentSessionDir" | "cwd">,
+  tab: Pick<Tab, "agentKind" | "agentSession" | "agentSessionDir" | "cwd">,
   id: string | null | undefined,
   dir: string | null | undefined,
+  agent?: string | null,
 ): AgentSessionPatch | null {
-  if (!validSessionId(id)) return null;
+  const kind = isAgentKind(agent) ? agent : inferAgentKind(id);
+  if (!kind || !validSessionIdFor(kind, id)) return null;
   const directory = dir?.trim() || undefined;
   if (directory && !dirsCompatible(directory, tab.cwd)) return null;
   const sameSession = tab.agentSession === id;
+  const sameKind = agentKindOf(tab) === kind;
   const sameDir = !directory || tab.agentSessionDir === directory;
-  if (sameSession && sameDir) return null;
+  if (sameSession && sameKind && sameDir) return null;
   return {
+    agentKind: kind,
     agentSession: id,
     ...(directory ? { agentSessionDir: directory } : {}),
   };
@@ -71,13 +121,23 @@ export function latchPatch(
 /** argv0 wrappers that do not change which program actually runs. */
 const WRAPPERS = new Set(["sudo", "command", "exec", "env", "nice", "time", "doas"]);
 
+/** Program basename without a Windows executable suffix. */
+function programName(cmd: string): string {
+  return (cmd.split(/[\\/]/).pop() ?? "").replace(/\.(exe|cmd|bat)$/i, "");
+}
+
 /**
  * True when a shell command line launches opencode (possibly through a
  * wrapper or leading assignments). Only argv0 is considered, so
  * `cat opencode.log` does not match.
  */
 export function isOpencodeCommand(cmd: string | null | undefined): boolean {
-  if (!cmd) return false;
+  return agentCommandKind(cmd) === "opencode";
+}
+
+/** The agent a command line launches, from argv0 only. */
+export function agentCommandKind(cmd: string | null | undefined): AgentKind | null {
+  if (!cmd) return null;
   const tokens = cmd.trim().split(/\s+/).filter(Boolean);
   let i = 0;
   while (i < tokens.length) {
@@ -88,8 +148,11 @@ export function isOpencodeCommand(cmd: string | null | undefined): boolean {
     }
     break;
   }
-  const prog = tokens[i]?.split("/").pop() ?? "";
-  return prog === "opencode";
+  const prog = programName(tokens[i] ?? "");
+  if (prog === "opencode") return "opencode";
+  if (prog === "codex") return "codex";
+  if (prog === "claude") return "claude";
+  return null;
 }
 
 /**
@@ -108,7 +171,7 @@ export function tabForReport(
 ): Tab | undefined {
   const tabs = workspaces.flatMap((w) => w.tabs);
   const byId = tabId ? tabs.find((t) => t.id === tabId) : undefined;
-  if (!validSessionId(session)) return byId;
+  if (inferAgentKind(session) === null) return byId;
   if (byId?.agentSession === session) return byId;
   return tabs.find((t) => t.agentSession === session) ?? byId;
 }
@@ -125,27 +188,32 @@ export function applyAgentReport(
   tabId: string,
   session: string | null | undefined,
   dir: string | null | undefined,
+  agent?: string | null,
 ): AgentReportResult {
   const ws = workspaces.find((w) => w.tabs.some((t) => t.id === tabId));
   const tab = ws?.tabs.find((t) => t.id === tabId);
   if (!tab) return "ignored";
   if (session === null || session === undefined) {
-    if (!tab.agentSession && !tab.agentSessionDir && !tab.agentTitle) return "ignored";
+    if (!tab.agentSession && !tab.agentSessionDir && !tab.agentTitle && !tab.agentKind) {
+      return "ignored";
+    }
     delete tab.agentSession;
     delete tab.agentSessionDir;
     delete tab.agentTitle;
+    delete tab.agentKind;
     return "cleared";
   }
-  const patch = latchPatch(tab, session, dir);
+  const patch = latchPatch(tab, session, dir, agent);
   if (!patch) return "ignored";
   if (tab.agentSession !== patch.agentSession) delete tab.agentSessionDir;
+  tab.agentKind = patch.agentKind;
   tab.agentSession = patch.agentSession;
   if (patch.agentSessionDir) tab.agentSessionDir = patch.agentSessionDir;
   return "latched";
 }
 
 /**
- * Whether a finished command means opencode left the tab. Only a real
+ * Whether a finished command means an agent left the tab. Only a real
  * shell-reported end (OSC 133) counts: the idle fallback can fire during a
  * long model turn and must never clear a live session.
  */
@@ -153,7 +221,7 @@ export function shouldClearAgentOnCommandEnd(
   sawOsc: boolean,
   cmd: string | null | undefined,
 ): boolean {
-  return sawOsc && isOpencodeCommand(cmd);
+  return sawOsc && agentCommandKind(cmd) !== null;
 }
 
 /** The opencode session title behind a tab label ("OC | <title>"). */
@@ -194,6 +262,16 @@ export function opencodeResume(id: string): string {
   return `opencode --session ${id}`;
 }
 
+/** The command that resumes one exact codex session. */
+export function codexResume(id: string): string {
+  return `codex resume ${id}`;
+}
+
+/** The fallback when the tab has no latched id yet. */
+export function codexResumeLast(): string {
+  return "codex resume --last";
+}
+
 /**
  * True when a shell-reported command is the resume line muis injected while
  * restoring a tab. Starting it is not new work by the user: the tab is
@@ -209,14 +287,54 @@ export function isInjectedResume(
 }
 
 /**
- * The session a restored tab should resume, or null to leave it as a plain
- * shell. Only sessions present in the live list for this directory are
- * eligible; a deleted session never launches a broken opencode.
+ * Best codex session for a restored tab: the newest session in the tab's
+ * directory that no other tab has claimed. Same-directory sibling tabs get
+ * different sessions instead of all resuming the newest one.
+ */
+export function pickCodexSession(
+  sessions: AgentSessionInfo[],
+  cwd: string,
+  claimed: ReadonlySet<string> = new Set(),
+): string | null {
+  for (const s of sessions) {
+    if (dirsCompatible(s.directory, cwd) && !claimed.has(s.id) && isUuidSessionId(s.id)) {
+      return s.id;
+    }
+  }
+  return null;
+}
+
+/**
+ * The codex session a restored tab should resume. A latched UUID is exact
+ * and authoritative (codex looks it up across all folders). Without one,
+ * fall back to the newest unclaimed session for the tab's directory.
+ */
+export function resolveCodexSession(
+  tab: Pick<Tab, "agentKind" | "agentSession" | "cwd">,
+  sessions: AgentSessionInfo[],
+  claimed: ReadonlySet<string> = new Set(),
+): string | null {
+  if (agentKindOf(tab) !== "codex") return null;
+  if (isUuidSessionId(tab.agentSession) && !claimed.has(tab.agentSession)) {
+    return tab.agentSession;
+  }
+  return pickCodexSession(sessions, tab.cwd, claimed);
+}
+
+/**
+ * The session a restored opencode tab should resume, or null to leave it as
+ * a plain shell. Only sessions present in the live list for this directory
+ * are eligible; a deleted session never launches a broken opencode.
  */
 export function resolveRestoreSession(
-  tab: Pick<Tab, "agentSession" | "agentSessionDir" | "agentTitle" | "title" | "cwd">,
+  tab: Pick<Tab, "agentKind" | "agentSession" | "agentSessionDir" | "agentTitle" | "title" | "cwd">,
   sessions: AgentSessionInfo[],
 ): string | null {
+  const kind = agentKindOf(tab);
+  // Codex/Claude ids never go through opencode's list. A title-only tab
+  // predates session ids and is still opencode.
+  if (kind === "codex" || kind === "claude") return null;
+  if (kind === null && !tab.agentTitle) return null;
   if (!tab.agentSession && !tab.agentTitle) return null;
   const byDir = (id: string) => sessions.find(
     (s) =>
@@ -245,7 +363,7 @@ export interface RestoreEntry {
 
 /** True when a tab has anything worth resolving on restore. */
 export function isRestorableAgent(tab: Tab): boolean {
-  return Boolean(tab.agentSession) || Boolean(tab.agentTitle);
+  return Boolean(tab.agentSession) || Boolean(tab.agentTitle) || agentKindOf(tab) !== null;
 }
 
 /**

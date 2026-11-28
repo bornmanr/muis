@@ -1,11 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  canGoBack,
+  canGoForward,
   clampPreviewWidth,
   defaultPreviewWidth,
+  emptyHistory,
   hostOf,
   MAX_PREVIEW_WIDTH,
   MIN_PREVIEW_WIDTH,
   normalizeUrl,
+  pushUrl,
+  stepUrl,
 } from "./browser";
 
 describe("normalizeUrl", () => {
@@ -55,5 +60,42 @@ describe("preview width", () => {
   it("reports the host for the header", () => {
     expect(hostOf("http://localhost:5173/")).toBe("localhost:5173");
     expect(hostOf("nope")).toBe("");
+  });
+});
+
+describe("browser pane history", () => {
+  it("pushes entries and steps back and forward", () => {
+    let h = emptyHistory();
+    expect(canGoBack(h)).toBe(false);
+    h = pushUrl(h, "http://a/");
+    h = pushUrl(h, "http://b/");
+    expect(canGoBack(h)).toBe(true);
+    expect(canGoForward(h)).toBe(false);
+
+    const back = stepUrl(h, -1);
+    expect(back.url).toBe("http://a/");
+    h = back.state;
+    expect(canGoBack(h)).toBe(false);
+    expect(canGoForward(h)).toBe(true);
+    expect(stepUrl(h, -1).url).toBeNull();
+
+    const forward = stepUrl(h, 1);
+    expect(forward.url).toBe("http://b/");
+    expect(stepUrl(forward.state, 1).url).toBeNull();
+  });
+
+  it("drops forward entries when a new URL is pushed", () => {
+    let h = emptyHistory();
+    h = pushUrl(h, "http://a/");
+    h = pushUrl(h, "http://b/");
+    h = stepUrl(h, -1).state;
+    h = pushUrl(h, "http://c/");
+    expect(h.entries).toEqual(["http://a/", "http://c/"]);
+    expect(stepUrl(h, 1).url).toBeNull();
+  });
+
+  it("does not duplicate the current URL", () => {
+    const h = pushUrl(pushUrl(emptyHistory(), "http://a/"), "http://a/");
+    expect(h.entries).toEqual(["http://a/"]);
   });
 });
