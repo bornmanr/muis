@@ -163,6 +163,7 @@ describe("SessionStore persistence", () => {
     s.newTab("agent", "/home/user/project");
     const t = s.activeTab()!;
     t.manual = true;
+    t.agentKind = "opencode";
     t.agentSession = "ses_abc123";
     t.agentSessionDir = "/home/user/project";
     t.agentTitle = "Fix the clock";
@@ -176,9 +177,29 @@ describe("SessionStore persistence", () => {
     expect(back.workspaces.map((w) => w.name)).toEqual(["home", "other"]);
     expect(back.activeTab()?.title).toBe("agent");
     expect(back.activeTab()?.manual).toBe(true);
+    expect(back.activeTab()?.agentKind).toBe("opencode");
     expect(back.activeTab()?.agentSession).toBe("ses_abc123");
     expect(back.activeTab()?.agentSessionDir).toBe("/home/user/project");
     expect(back.activeTab()?.agentTitle).toBe("Fix the clock");
+  });
+
+  it("roundtrips a codex uuid and keeps old ses_ files opencode", () => {
+    const s = store();
+    s.newTab("codex", "/home/user/project");
+    const t = s.activeTab()!;
+    t.agentKind = "codex";
+    t.agentSession = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
+    const back = SessionStore.fromJSON(s.toJSON());
+    expect(back.activeTab()?.agentKind).toBe("codex");
+    expect(back.activeTab()?.agentSession).toBe("01a120a6-e4a2-7440-ac83-f3bbbc58f4fa");
+
+    const old = JSON.parse(s.toJSON());
+    const tabs = old.workspaces[0].tabs;
+    const target = tabs.find((t: { agentKind?: string }) => t.agentKind === "codex");
+    delete target.agentKind;
+    const legacy = SessionStore.fromJSON(JSON.stringify(old));
+    expect(legacy.activeTab()?.agentKind).toBeUndefined();
+    expect(legacy.activeTab()?.agentSession).toBe("01a120a6-e4a2-7440-ac83-f3bbbc58f4fa");
   });
 
   it("drops a closed tab from the serialized form", () => {

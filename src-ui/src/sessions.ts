@@ -9,8 +9,10 @@ export interface Tab {
   cwd: string;
   /** User pinned the title; shell OSC 0/2 must not overwrite it. */
   manual?: boolean;
-  /** Exact agent session reported by the TUI/server plugin. */
+  /** Exact agent session reported by the TUI/server plugin or a hook. */
   agentSession?: string;
+  /** Which agent owns `agentSession`; absent on old opencode-only files. */
+  agentKind?: "opencode" | "codex" | "claude";
   /** Directory that session belongs to, to reject cross-project ids. */
   agentSessionDir?: string;
   /** Last session title opencode put in the terminal title ("OC | ..."). */
@@ -335,8 +337,16 @@ function sanitizeTab(value: unknown): Tab | null {
   if (!id || title === null || cwd === null) return null;
   const tab: Tab = { id, title, cwd };
   if (typeof raw.manual === "boolean") tab.manual = raw.manual;
-  if (typeof raw.agentSession === "string" && /^ses_[A-Za-z0-9]+$/.test(raw.agentSession)) {
-    tab.agentSession = raw.agentSession;
+  const session = raw.agentSession;
+  if (
+    typeof session === "string" &&
+    (/^ses_[A-Za-z0-9]+$/.test(session) ||
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(session))
+  ) {
+    tab.agentSession = session;
+  }
+  if (raw.agentKind === "opencode" || raw.agentKind === "codex" || raw.agentKind === "claude") {
+    tab.agentKind = raw.agentKind;
   }
   if (typeof raw.agentSessionDir === "string" && raw.agentSessionDir) {
     tab.agentSessionDir = raw.agentSessionDir;

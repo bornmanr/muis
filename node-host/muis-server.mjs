@@ -248,6 +248,92 @@ async function opencodeSessions(cwd) {
   }
 }
 
+/* -------------------------------- codex -------------------------------- */
+
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function codexHome() {
+  const home = process.env.CODEX_HOME;
+  if (home && home.trim()) return path.resolve(home);
+  return path.join(os.homedir(), ".codex");
+}
+
+function rolloutId(file) {
+  const match = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i.exec(
+    file,
+  );
+  return match ? match[1] : "";
+}
+
+/** The first line of a rollout, without reading the whole transcript. */
+async function firstLine(file) {
+  let handle;
+  try {
+    handle = await fs.open(file, "r");
+    const buffer = Buffer.alloc(64 * 1024);
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
+    return buffer.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0];
+  } catch {
+    return "";
+  } finally {
+    await handle?.close().catch(() => {});
+  }
+}
+
+async function rolloutFiles(dir, out, depth = 0) {
+  if (depth > 4 || out.length > 4_000) return;
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (entry.name === "archived") continue;
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      await rolloutFiles(full, out, depth + 1);
+    } else if (entry.name.startsWith("rollout-") && entry.name.endsWith(".jsonl")) {
+      let modified = 0;
+      try {
+        modified = (await fs.stat(full)).mtimeMs;
+      } catch {
+        continue;
+      }
+      out.push({ file: full, modified });
+    }
+  }
+}
+
+/**
+ * Codex sessions, newest first, for resuming a tab that never reported an
+ * exact id. Only the first line of the newest rollouts is read.
+ */
+async function codexSessions() {
+  const files = [];
+  await rolloutFiles(path.join(codexHome(), "sessions"), files);
+  files.sort((a, b) => b.modified - a.modified);
+  const sessions = [];
+  for (const { file } of files.slice(0, 400)) {
+    const line = await firstLine(file);
+    let id = "";
+    let directory = "";
+    try {
+      const meta = JSON.parse(line);
+      if (meta?.type === "session_meta") {
+        const payload = meta.payload ?? meta;
+        id = String(payload.id ?? "");
+        directory = String(payload.cwd ?? "");
+      }
+    } catch {
+      /* truncated rollout: fall back to the name */
+    }
+    if (!UUID_RE.test(id)) id = rolloutId(file);
+    if (UUID_RE.test(id)) sessions.push({ id, title: "", directory });
+  }
+  return sessions;
+}
+
 /* --------------------------- file viewer --------------------------- */
 
 /** Loopback viewer with a token and an allow-list, same rules as muis-core. */
@@ -601,6 +687,9 @@ async function rpc(method, args, state) {
     case "opencode_sessions":
       return opencodeSessions(args?.cwd);
 
+    case "codex_sessions":
+      return codexSessions();
+
     case "install_opencode_plugin":
       return installOpencodePlugin();
 
@@ -814,6 +903,22 @@ function tabFrom(flags) {
   return flags.tab ?? process.env.MUIS_TAB_ID ?? undefined;
 }
 
+/** The exact codex thread in a `notify` payload, if there is one. */
+function codexTurn(raw) {
+  if (!raw) return null;
+  let payload;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (payload?.type !== "agent-turn-complete") return null;
+  const id = String(payload["thread-id"] ?? "");
+  if (!UUID_RE.test(id)) return null;
+  const directory = typeof payload.cwd === "string" ? payload.cwd : undefined;
+  return { agent: "codex", session: id, directory };
+}
+
 /** `--muis-notify`: the toast/activity client the opencode plugin calls. */
 async function notifyMode(argv) {
   const flags = parseFlags(argv);
@@ -831,7 +936,19 @@ async function notifyMode(argv) {
     console.error("muis-notify: --body is required");
     return 2;
   }
-  return (await sendToPipe(socketName, payload)) ? 0 : 1;
+  if (!(await sendToPipe(socketName, payload))) return 1;
+  // Codex appends its event JSON as the final argument. Use the same hook to
+  // latch the exact thread id, so the tab can resume that chat on restart.
+  const turn = codexTurn((flags.rest ?? []).find((arg) => arg.startsWith("{")));
+  if (turn) {
+    const tab = tabFrom(flags);
+    await sendToPipe(socketName, {
+      kind: "agent-session",
+      ...turn,
+      ...(tab ? { tab_id: tab } : {}),
+    });
+  }
+  return 0;
 }
 
 /** `--muis-agent`: report which agent session a tab is showing. */

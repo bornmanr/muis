@@ -1,17 +1,24 @@
 import { describe, expect, it } from "vitest";
 import {
+  agentCommandKind,
+  agentKindOf,
+  codexResume,
   dirsCompatible,
   isOpencodeCommand,
   isOpencodeTitle,
   isRestorableAgent,
+  isUuidSessionId,
   latchPatch,
   normalizeDir,
   opencodeTitleFromLabel,
+  pickCodexSession,
   pickSessionByTitle,
+  resolveCodexSession,
   resolveRestoreSession,
   restoreQueue,
   shouldClearAgentOnCommandEnd,
   validSessionId,
+  validSessionIdFor,
   type AgentSessionInfo,
   applyAgentReport,
   isInjectedResume,
@@ -56,6 +63,7 @@ describe("agent session ids and directories", () => {
 describe("latchPatch", () => {
   it("latches a valid id and its directory", () => {
     expect(latchPatch(tab(), "ses_abc123", "/home/user/project")).toEqual({
+      agentKind: "opencode",
       agentSession: "ses_abc123",
       agentSessionDir: "/home/user/project",
     });
@@ -63,13 +71,28 @@ describe("latchPatch", () => {
 
   it("accepts a directory-less report from the TUI route", () => {
     expect(latchPatch(tab(), "ses_abc123", null)).toEqual({
+      agentKind: "opencode",
       agentSession: "ses_abc123",
+    });
+  });
+
+  it("latches a codex uuid from the notify payload", () => {
+    const id = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
+    expect(latchPatch(tab(), id, "/home/user/project", "codex")).toEqual({
+      agentKind: "codex",
+      agentSession: id,
+      agentSessionDir: "/home/user/project",
+    });
+    expect(latchPatch(tab(), id, null)).toEqual({
+      agentKind: "codex",
+      agentSession: id,
     });
   });
 
   it("rejects invalid ids and a different project", () => {
     expect(latchPatch(tab(), "nope", null)).toBeNull();
     expect(latchPatch(tab(), "ses_abc123", "/other/project")).toBeNull();
+    expect(latchPatch(tab(), "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa", "/other/project")).toBeNull();
   });
 
   it("does nothing when the same session and directory are already set", () => {
@@ -78,7 +101,11 @@ describe("latchPatch", () => {
     expect(latchPatch(t, "ses_abc123", null)).toBeNull();
     // A newly learned directory is still worth saving.
     expect(latchPatch(tab({ agentSession: "ses_abc123" }), "ses_abc123", "/home/user/project"))
-      .toEqual({ agentSession: "ses_abc123", agentSessionDir: "/home/user/project" });
+      .toEqual({
+        agentKind: "opencode",
+        agentSession: "ses_abc123",
+        agentSessionDir: "/home/user/project",
+      });
   });
 });
 
@@ -170,6 +197,68 @@ describe("resolveRestoreSession", () => {
   });
 });
 
+describe("codex sessions", () => {
+  const id = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
+  const older = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fb";
+  const sessions = [
+    session({ id, title: "", directory: "/home/user/project" }),
+    session({ id: older, title: "", directory: "/home/user/project" }),
+    session({ id: "01a120a6-e4a2-7440-ac83-f3bbbc58f4fc", title: "", directory: "/other" }),
+  ];
+
+  it("accepts only UUIDs for codex and keeps opencode ids separate", () => {
+    expect(isUuidSessionId(id)).toBe(true);
+    expect(isUuidSessionId("ses_abc")).toBe(false);
+    expect(validSessionIdFor("codex", id)).toBe(true);
+    expect(validSessionIdFor("codex", "ses_abc")).toBe(false);
+    expect(validSessionIdFor("opencode", "ses_abc")).toBe(true);
+    expect(validSessionIdFor("opencode", id)).toBe(false);
+  });
+
+  it("resumes a latched id exactly and does not hand it to opencode", () => {
+    const t = tab({ agentKind: "codex" as const, agentSession: id });
+    expect(resolveCodexSession(t, sessions)).toBe(id);
+    expect(resolveRestoreSession(t, sessions)).toBeNull();
+  });
+
+  it("falls back to the newest unclaimed session in the tab directory", () => {
+    const t = tab({ agentKind: "codex" as const });
+    expect(pickCodexSession(sessions, t.cwd)).toBe(id);
+    expect(pickCodexSession(sessions, t.cwd, new Set([id]))).toBe(older);
+    expect(resolveCodexSession(t, sessions, new Set([id]))).toBe(older);
+  });
+
+  it("never picks a session from another directory", () => {
+    expect(pickCodexSession(sessions, "/elsewhere")).toBeNull();
+  });
+
+  it("builds the exact resume command", () => {
+    expect(codexResume(id)).toBe(`codex resume ${id}`);
+  });
+
+  it("recognizes codex and claude command lines, including Windows shims", () => {
+    expect(agentCommandKind("codex")).toBe("codex");
+    expect(agentCommandKind("codex resume 01a1")).toBe("codex");
+    expect(agentCommandKind("C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd")).toBe("codex");
+    expect(agentCommandKind("claude --continue")).toBe("claude");
+    expect(agentCommandKind("opencode --session ses_x")).toBe("opencode");
+    expect(agentCommandKind("cat codex.log")).toBeNull();
+    expect(shouldClearAgentOnCommandEnd(true, "codex resume 01a1")).toBe(true);
+  });
+
+  it("infers the kind from an old stored id", () => {
+    expect(agentKindOf(tab({ agentSession: "ses_x" }))).toBe("opencode");
+    expect(agentKindOf(tab({ agentSession: id }))).toBe("codex");
+    expect(agentKindOf(tab())).toBeNull();
+  });
+
+  it("compares Windows paths case-insensitively and slash-agnostically", () => {
+    expect(dirsCompatible("C:\\Users\\Me\\Project", "c:/users/me/project/")).toBe(true);
+    expect(dirsCompatible("C:\\Users\\Me\\Project\\sub", "c:/users/me/project")).toBe(true);
+    expect(dirsCompatible("/home/Me", "/home/me")).toBe(false);
+  });
+});
+
 describe("restoreQueue", () => {
   const ws = (id: string, active: number, tabs: Tab[]): Workspace => ({
     id,
@@ -230,8 +319,17 @@ describe("applyAgentReport", () => {
     const ws = workspaces();
     expect(applyAgentReport(ws, "t1", "ses_new", "/home/user/project")).toBe("latched");
     expect(ws[0].tabs[0].agentSession).toBe("ses_new");
+    expect(ws[0].tabs[0].agentKind).toBe("opencode");
     expect(ws[0].tabs[0].agentSessionDir).toBe("/home/user/project");
     expect(ws[0].tabs[0].agentTitle).toBe("Old");
+  });
+
+  it("latches a codex thread without the old opencode metadata", () => {
+    const ws = workspaces();
+    const id = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
+    expect(applyAgentReport(ws, "t1", id, "/home/user/project", "codex")).toBe("latched");
+    expect(ws[0].tabs[0].agentKind).toBe("codex");
+    expect(ws[0].tabs[0].agentSession).toBe(id);
   });
 
   it("clears session and title when opencode goes home", () => {
@@ -240,6 +338,7 @@ describe("applyAgentReport", () => {
     expect(ws[0].tabs[0].agentSession).toBeUndefined();
     expect(ws[0].tabs[0].agentSessionDir).toBeUndefined();
     expect(ws[0].tabs[0].agentTitle).toBeUndefined();
+    expect(ws[0].tabs[0].agentKind).toBeUndefined();
     // Clearing twice changes nothing.
     expect(applyAgentReport(ws, "t1", null, null)).toBe("ignored");
   });
