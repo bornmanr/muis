@@ -105,6 +105,11 @@ This is the most stable managed-machine path: a stable `muis` command, no
 State, config, and logs stay in `%APPDATA%\muis` and `%LOCALAPPDATA%\muis`, so
 the npm package and a source checkout share the same sessions.
 
+`muis --app` opens the same host in a dedicated Edge/Chrome app window with no
+tabs or address bar. It uses the browser already installed on the machine and
+starts no new executable; if no Chromium-family browser is found it falls back
+to a normal tab.
+
 npm 12 blocks dependency install scripts by default. Windows and macOS are
 unaffected because `node-pty` ships prebuilds; on Linux install with
 `npm install -g --allow-scripts=node-pty muis-cli`.
