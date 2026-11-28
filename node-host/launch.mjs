@@ -14,7 +14,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readdirSync, realpathSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -24,9 +24,30 @@ const IS_WIN = process.platform === "win32";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(HERE, "..");
 const UI = path.join(REPO, "src-ui");
-const DIST = path.join(UI, "dist");
 const HOST = path.join(HERE, "muis-server.mjs");
 const DEFAULT_PORT = 7800;
+/** A published package ships the built bundle inside the package. */
+const PACKED_DIST = path.join(HERE, "dist");
+/** A source checkout builds it under `src-ui`. */
+const SOURCE_DIST = path.join(UI, "dist");
+
+/**
+ * The frontend bundle to serve. A published install carries it next to this
+ * script; a checkout falls back to `src-ui/dist`. `MUIS_UI_DIST` still wins.
+ */
+export function resolveDist() {
+  if (process.env.MUIS_UI_DIST) return process.env.MUIS_UI_DIST;
+  if (existsSync(path.join(PACKED_DIST, "index.html"))) return PACKED_DIST;
+  return SOURCE_DIST;
+}
+
+/**
+ * Whether this is a source checkout (which may need a build and a dependency
+ * install) rather than an installed package (which already has both).
+ */
+export function isCheckout() {
+  return existsSync(path.join(HERE, "package-lock.json")) && existsSync(UI);
+}
 
 /** Newest mtime (ms) under `target`, or 0 when it does not exist. */
 export function newestMtime(target) {
@@ -124,6 +145,15 @@ function parse(argv) {
 async function main() {
   const options = parse(process.argv.slice(2));
   const port = options.port ?? DEFAULT_PORT;
+  const dist = resolveDist();
+  const checkout = isCheckout();
+
+  // Prints the Codex `notify` entry for this install, so a global npm path
+  // never has to be guessed. JSON string escaping is also valid TOML.
+  if (options.passthrough.includes("--notify-command")) {
+    console.log(JSON.stringify([process.execPath, HOST, "--muis-notify", "--body", "done"]));
+    return;
+  }
 
   // A second double-click should bring the window back, not start a second
   // server on a different port.
@@ -134,12 +164,12 @@ async function main() {
     return;
   }
 
-  if (!existsSync(path.join(HERE, "node_modules"))) {
+  if (checkout && !existsSync(path.join(HERE, "node_modules"))) {
     console.log("muis: installing host dependencies (once)");
     await run("npm", ["ci"], HERE);
   }
 
-  if (!process.env.MUIS_UI_DIST && needsBuild({ dist: DIST, sources: uiSources() })) {
+  if (checkout && !process.env.MUIS_UI_DIST && needsBuild({ dist, sources: uiSources() })) {
     if (!existsSync(path.join(UI, "node_modules"))) {
       console.log("muis: installing frontend dependencies (once)");
       await run("npm", ["ci"], UI);
@@ -148,7 +178,7 @@ async function main() {
     await run("npm", ["run", "build"], UI);
   }
 
-  const args = [HOST, "--port", String(port), ...options.passthrough];
+  const args = [HOST, "--port", String(port), "--root", dist, ...options.passthrough];
   const child = spawn(process.execPath, args, { stdio: "inherit" });
   const forward = (signal) => () => child.kill(signal);
   process.on("SIGINT", forward("SIGINT"));
@@ -156,8 +186,18 @@ async function main() {
   child.on("exit", (code) => process.exit(code ?? 0));
 }
 
-// Only run when executed, so the tests can import the helpers.
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+// Only run when executed, so the tests can import the helpers. npm installs
+// the bin as a symlink, so compare real paths rather than resolved ones.
+export function isMainModule(entry = process.argv[1], self = fileURLToPath(import.meta.url)) {
+  if (!entry) return false;
+  try {
+    return realpathSync(entry) === realpathSync(self);
+  } catch {
+    return path.resolve(entry) === path.resolve(self);
+  }
+}
+
+if (isMainModule()) {
   main().catch((error) => {
     console.error(`muis: ${error.message}`);
     process.exit(1);

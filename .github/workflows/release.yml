@@ -48,6 +48,45 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
+  # The npm package is the Windows path: `npm i -g muis-cli`, no compiled
+  # binary and no checkout. Like the tarball, only a tagged main publishes it.
+  npm-package:
+    name: npm package
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: src-ui/package-lock.json
+      - run: npm ci
+        working-directory: src-ui
+      - run: npm run build
+        working-directory: src-ui
+      - name: Stamp the release version
+        working-directory: node-host
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: npm version "${VERSION}" --no-git-tag-version --allow-same-version
+      - name: Check for an npm token
+        id: token
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "${NPM_TOKEN}" ]; then
+            echo "available=yes" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::warning::NPM_TOKEN is not set; skipping the npm package"
+          fi
+      - name: Publish to npm
+        if: steps.token.outputs.available == 'yes'
+        working-directory: node-host
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: npm publish --access public
+
   # The Linux tarball is the artifact Veldmuis repackages as veldmuis-muis.
   linux-tarball:
     name: Linux tarball
