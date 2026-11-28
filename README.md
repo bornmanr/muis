@@ -4,7 +4,7 @@ muis is the terminal emulator for Veldmuis: Rust backend, xterm.js
 frontend, Tauri native window. It ships as the Veldmuis Arch system package
 (the default).
 
-The packaged artifacts are the Veldmuis Linux tarball and the `muis-cli` npm
+The packaged artifacts are the Veldmuis Linux tarball and the `@veldmuis/muis` npm
 package. Windows has no installer and no packaged binary: it runs in browser
 mode from the npm package (no checkout, no build step) or from source, either
 on Node (`npm start`) or, where policy allows compiled binaries, via the Rust
@@ -105,7 +105,7 @@ The npm package carries the built frontend and the opencode plugin, so there
 is nothing to clone or build:
 
 ```powershell
-npm install -g muis-cli
+npm install -g @veldmuis/muis
 muis
 ```
 
@@ -114,14 +114,25 @@ This is the most stable managed-machine path: a stable `muis` command, no
 State, config, and logs stay in `%APPDATA%\muis` and `%LOCALAPPDATA%\muis`, so
 the npm package and a source checkout share the same sessions.
 
-`muis --app` opens the same host in a dedicated Edge/Chrome app window with no
-tabs or address bar. It uses the browser already installed on the machine and
-starts no new executable; if no Chromium-family browser is found it falls back
-to a normal tab.
+On Windows, `muis` opens a native window by default. It uses an optional
+N-API addon (`@nativewindow/webview`) over WebView2, loaded inside `node.exe`;
+no Electron or Tauri executable is started. Windows 11 ships the WebView2
+runtime. If the addon or runtime is unavailable, muis falls back to an
+Edge/Chrome app window automatically.
+
+```powershell
+muis            # Windows: native window; Linux/macOS: tab
+muis --native   # native window explicitly
+muis --app      # Edge/Chrome app window (no tabs or address bar)
+muis --tab      # normal browser tab
+```
+
+`--app` also starts no new executable and falls back to a normal tab when no
+Chromium-family browser is found.
 
 npm 12 blocks dependency install scripts by default. Windows and macOS are
 unaffected because `node-pty` ships prebuilds; on Linux install with
-`npm install -g --allow-scripts=node-pty muis-cli`.
+`npm install -g --allow-scripts=node-pty @veldmuis/muis`.
 
 ### Node host from source
 

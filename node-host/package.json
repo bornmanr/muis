@@ -1,5 +1,5 @@
 {
-  "name": "muis-cli",
+  "name": "@veldmuis/muis",
   "version": "0.1.0",
   "description": "muis terminal emulator: a browser host for agent terminals, with no compiled binary",
   "type": "module",
@@ -10,8 +10,10 @@
     "launch.mjs",
     "muis-server.mjs",
     "open.mjs",
+    "native.mjs",
     "dist",
-    "opencode-plugin"
+    "opencode-plugin",
+    "muis.png"
   ],
   "scripts": {
     "start": "node launch.mjs",
@@ -22,6 +24,9 @@
   "dependencies": {
     "node-pty": "^1.1.0",
     "ws": "^8.18.3"
+  },
+  "optionalDependencies": {
+    "@nativewindow/webview": "1.0.7"
   },
   "engines": {
     "node": ">=20"
