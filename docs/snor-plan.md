@@ -2,7 +2,7 @@
 
 Status: **phases 1-3 implemented (first slice)**. Planning document with
 the spike results; the panel, supervisor, streaming, and settings are in
-the tree. Remaining work is listed at the end.
+the tree. Remaining work is tracked in `docs/deferred.md`.
 Checked against `main` at `463b078` (2026-10-24); the Phase 0 spike in
 this document ran on that commit.
 

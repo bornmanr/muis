@@ -2154,7 +2154,8 @@ async function resolveSnorRead(text: string): Promise<SnorRead> {
   const plain: SnorRead = { prompt: text, context: "", source: "" };
   const slash = parseSnorSlash(text);
   if (!slash || !IN_TAURI) return plain;
-  const cwd = store.currentWorkspace()?.dir;
+  const ws = store.currentWorkspace();
+  const cwd = ws?.tabs[ws.active]?.cwd ?? ws?.dir;
   if (!cwd) throw new Error("no workspace directory to read from");
   const mask = (value: string): string =>
     cfg.snor.scrubSecrets ? scrubSecrets(value) : value;
