@@ -352,10 +352,13 @@ pub struct AgentSession {
     pub id: String,
     pub title: String,
     pub directory: String,
+    /// The opencode project this session belongs to, across its worktrees.
+    #[serde(rename = "projectId")]
+    pub project_id: String,
 }
 
 /// Parse the JSON emitted by `opencode session list --format json`. Unknown
-/// fields are ignored; a missing title/directory defaults to empty.
+/// fields are ignored; a missing title/directory/project id defaults to empty.
 fn parse_agent_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
     #[derive(serde::Deserialize)]
     struct Raw {
@@ -364,6 +367,8 @@ fn parse_agent_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
         title: String,
         #[serde(default)]
         directory: String,
+        #[serde(default, rename = "projectId")]
+        project_id: String,
     }
     let raw: Vec<Raw> = serde_json::from_str(json).map_err(|e| e.to_string())?;
     Ok(raw
@@ -372,6 +377,7 @@ fn parse_agent_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
             id: r.id,
             title: r.title,
             directory: r.directory,
+            project_id: r.project_id,
         })
         .collect())
 }
@@ -452,6 +458,7 @@ async fn codex_sessions() -> Vec<AgentSession> {
                 id: s.id,
                 title: String::new(),
                 directory: s.directory,
+                project_id: String::new(),
             })
             .collect()
     })
@@ -974,7 +981,7 @@ mod tests {
     #[test]
     fn parses_opencode_session_list_json() {
         let parsed = parse_agent_sessions(
-            r#"[{"id":"ses_a1","title":"Fix it","directory":"/p","extra":1}]"#,
+            r#"[{"id":"ses_a1","title":"Fix it","directory":"/p","projectId":"proj_1","extra":1}]"#,
         )
         .unwrap();
         assert_eq!(
@@ -983,6 +990,7 @@ mod tests {
                 id: "ses_a1".into(),
                 title: "Fix it".into(),
                 directory: "/p".into(),
+                project_id: "proj_1".into(),
             }]
         );
         assert!(parse_agent_sessions("not json").is_err());
