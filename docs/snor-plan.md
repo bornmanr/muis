@@ -535,11 +535,14 @@ be visible in the transcript with the exact verb and arguments before it
 runs. Approvals, an allowlist and per-call budgets are requirements, not
 polish: the model reads untrusted terminal output and files.
 
-### First action slice (next PR)
+### First action slice (implemented)
 
 No tool protocol and no function calling: any GGUF can emit text. The
 reply may contain **one** action block, which the panel parses and turns
-into an approval card; nothing runs without a click.
+into an approval card; nothing runs without a click. Implemented in
+`parseSnorAction` (`src-ui/src/snor.ts`), the approval card and
+`applySnorAction` (`src-ui/src/main.ts`); the tab ids come from the
+sessions card so the model never guesses one.
 
 ```json
 {"do": "tab",   "session": "skemer", "cwd": "/home/x/Projects/skemer"}
@@ -557,7 +560,10 @@ Rules for that slice:
   context for the next turn.
 - The system prompt says what it may propose, not what it did; the model
   must never claim an action ran.
-- Every refusal is visible: wrong tab, missing session, unknown verb.
+- Every refusal is visible: wrong tab, missing session, unknown verb,
+  plain shell, or no pty backend.
+- A file that still holds the pre-actions default prompt is upgraded on
+  read; an edited one is left alone.
 
 If Snor must act on files or run arbitrary commands, prefer
 reintroducing ACP and reusing a shared agent surface over building a

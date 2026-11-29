@@ -351,8 +351,10 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
   system prompt is `~/.config/muis/snor-system.md`, seeded on first use
   and opened from settings. Explicit read-only lookups: `/git`,
   `/docs`, `/file <path>`, `/todos`, and `/sessions` (workspace-scoped;
-  opencode todo counts come from the muis plugin). See
-  `docs/snor-plan.md`.
+  opencode todo counts come from the muis plugin). Snor may also propose
+  one window action per reply (`tab`, `focus`, `send`); it renders as a
+  card and only runs when you click Run, and `send` refuses plain
+  shells. See `docs/snor-plan.md`.
 - Agent state: `muis-agent report <working|blocked|done|idle> [--agent NAME]
   [--model NAME] [--session ses_ID]` tells the tab what the agent is doing.
   `blocked` is the state that cannot be inferred from output — it puts the

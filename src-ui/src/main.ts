@@ -24,7 +24,7 @@ import { QueryHistory } from "./history";
 import { WorkerClient, type Transport } from "./worker";
 import { SearchController } from "./search";
 import { SidePanelRegistry } from "./panels";
-import { buildSessionsCard, buildSnorContext, formatBytes, parseSnorHistory, parseSnorSlash, planSnorRequest, scrubSecrets, serializeSnorHistory, snorModelName, snorStateLabel, type SnorTurn } from "./snor";
+import { buildSessionsCard, buildSnorContext, describeSnorAction, formatBytes, parseSnorAction, parseSnorHistory, parseSnorSlash, planSnorRequest, scrubSecrets, serializeSnorHistory, snorModelName, snorStateLabel, type SnorAction, type SnorTurn } from "./snor";
 import { newActivityState, isTabBusy, anyTabBusy, forgetTab } from "./activity";
 import { OscParser, type NotifyEvent } from "./osc";
 import { CommandTracker, tabLabel as tabLabelOf } from "./commandbar";
@@ -2218,6 +2218,7 @@ function snorSessions() {
       dir: ws.dir,
       active: ws === current,
       tabs: ws.tabs.map((tab, index) => ({
+        id: tab.id,
         title: tab.title,
         cwd: tab.cwd,
         state: agentStates.stateOf(tab.id, now),
@@ -2571,6 +2572,142 @@ function mountSnor(body: HTMLElement): void {
   void refreshSnorStatus();
 }
 
+/** Turn a finished reply into display text plus a pending action request. */
+function finalizeSnorReply(turn: SnorTurn): void {
+  if (turn.role !== "assistant") return;
+  const parsed = parseSnorAction(turn.text);
+  turn.text = parsed.text;
+  if (parsed.action) turn.action = parsed.action;
+  else if (parsed.error) turn.actionNote = `action rejected: ${parsed.error}`;
+}
+
+function snorFindTab(id: string): { ws: (typeof store.workspaces)[number]; tab: (typeof store.workspaces)[number]["tabs"][number]; index: number } | null {
+  for (const ws of store.workspaces) {
+    const index = ws.tabs.findIndex((t) => t.id === id);
+    if (index >= 0) return { ws, tab: ws.tabs[index], index };
+  }
+  return null;
+}
+
+/**
+ * Run one approved action through the same paths the UI already uses for a
+ * click: a new tab, a session/tab switch, or a pty write. Never a raw shell.
+ */
+async function applySnorAction(action: SnorAction): Promise<string> {
+  if (action.do === "tab") {
+    const target = store.workspaces.find(
+      (w) => w.name === action.session || w.id === action.session,
+    );
+    if (!target) throw new Error(`no session named ${action.session}`);
+    const current = target === store.currentWorkspace();
+    const cwd = action.cwd
+      ? expandHome(action.cwd, homeDir)
+      : (target.tabs[target.active]?.cwd ?? target.dir);
+    const id = store.newTabIn(target, `Snor ${target.tabs.length + 1}`, cwd, current);
+    renderAll();
+    if (current) focusActiveTerminalOnSelect();
+    return `opened tab ${id} in ${target.name}${current ? "" : " (switch to it when ready)"}`;
+  }
+  if (action.do === "focus") {
+    const hit = snorFindTab(action.tab);
+    if (!hit) throw new Error(`no tab ${action.tab}`);
+    store.current = store.workspaces.indexOf(hit.ws);
+    hit.ws.active = hit.index;
+    renderAll();
+    focusActiveTerminalOnSelect();
+    return `focused ${hit.tab.title} (${hit.tab.id})`;
+  }
+  const hit = snorFindTab(action.tab);
+  if (!hit) throw new Error(`no tab ${action.tab}`);
+  const report = agentStates.get(hit.tab.id);
+  if (!report && !hit.tab.agentSession) {
+    throw new Error(
+      `${hit.tab.title} (${hit.tab.id}) is not an agent tab; Snor only writes to opencode or codex`,
+    );
+  }
+  if (!BACKEND) throw new Error("no pty backend in this window");
+  const line = `${action.text.replace(/[\r\n]+$/, "")}\r`;
+  await client.write(hit.ws.id, hit.tab.id, enc.encode(line));
+  return `sent to ${hit.tab.title} (${hit.tab.id})`;
+}
+
+async function runSnorAction(turn: SnorTurn): Promise<void> {
+  if (!turn.action || turn.actionState) return;
+  try {
+    turn.actionNote = await applySnorAction(turn.action);
+    turn.actionState = "ran";
+  } catch (e) {
+    turn.actionState = "failed";
+    turn.actionNote = String(e);
+  }
+  renderSnor();
+  scheduleSnorSave();
+}
+
+function cancelSnorAction(turn: SnorTurn): void {
+  if (!turn.action || turn.actionState) return;
+  turn.actionState = "cancelled";
+  turn.actionNote = "";
+  renderSnor();
+}
+
+/** Approval card: what Snor proposed, exactly, with Run/Cancel. */
+function snorActionCard(turn: SnorTurn): HTMLElement {
+  const action = turn.action;
+  const box = el("div", "snor-action");
+  if (!action) return box;
+  box.append(el("div", "snor-action-head", `snor wants to ${describeSnorAction(action)}`));
+  const target =
+    action.do === "tab" ? null : snorFindTab(action.tab);
+  if (action.do === "tab") {
+    const session = store.workspaces.find(
+      (w) => w.name === action.session || w.id === action.session,
+    );
+    box.append(
+      el(
+        "div",
+        "snor-action-detail",
+        session
+          ? `session ${session.name} (${session.id}) — ${action.cwd ?? session.dir}`
+          : `session ${action.session} — not found`,
+      ),
+    );
+  } else if (target) {
+    const agent = agentLabel(agentStates.get(target.tab.id));
+    box.append(
+      el(
+        "div",
+        "snor-action-detail",
+        `${target.tab.title} (${target.tab.id}) in ${target.ws.name} — ${target.tab.cwd}` +
+          (agent ? ` — ${agent}` : ""),
+      ),
+    );
+  } else {
+    box.append(el("div", "snor-action-detail", `tab ${action.tab} — not found`));
+  }
+  if (action.do === "send") box.append(el("pre", "snor-action-text", action.text));
+  if (turn.actionState) {
+    const label =
+      turn.actionState === "ran" ? "ran" : turn.actionState === "failed" ? "refused" : "dismissed";
+    box.append(
+      el(
+        "div",
+        `snor-action-state ${turn.actionState}`,
+        turn.actionNote ? `${label} — ${turn.actionNote}` : label,
+      ),
+    );
+    return box;
+  }
+  const buttons = el("div", "snor-action-buttons");
+  const run = el("button", "btn primary", "Run") as HTMLButtonElement;
+  run.addEventListener("click", () => void runSnorAction(turn));
+  const cancel = el("button", "btn", "Cancel") as HTMLButtonElement;
+  cancel.addEventListener("click", () => cancelSnorAction(turn));
+  buttons.append(run, cancel);
+  box.append(buttons);
+  return box;
+}
+
 function renderSnor(): void {
   if (!snorStatusEl || !snorLogEl) return;
   const model = snorModelName(cfg.snor.modelPath);
@@ -2614,6 +2751,8 @@ function renderSnor(): void {
         el("div", "snor-msg-context", `${turn.source ?? "terminal"} context attached (not saved)`),
       );
     }
+    if (turn.action) row.append(snorActionCard(turn));
+    else if (turn.actionNote) row.append(el("div", "snor-action-note", turn.actionNote));
     snorLogEl.append(row);
     if (turn.role === "assistant" && turn === conversation[conversation.length - 1]) {
       snorLiveEl = text;
@@ -2661,7 +2800,10 @@ if (IN_TAURI) {
     }
   });
   void listen("snor-done", () => {
+    const finished = snorActive;
     snorActive = null;
+    const last = finished?.[finished.length - 1];
+    if (last) finalizeSnorReply(last);
     snorStatus = { ...snorStatus, state: "ready", error: null };
     renderSnor();
     scheduleSnorSave();

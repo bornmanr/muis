@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   SNOR_MAX_ATTACHED_CHARS,
   SNOR_MAX_CONTEXT_CHARS,
+  SNOR_MAX_ACTION_TEXT,
   SNOR_MAX_SAVED_TURNS,
   buildSessionsCard,
+  describeSnorAction,
+  parseSnorAction,
   buildSnorContext,
   estimateSnorTokens,
   formatBytes,
@@ -275,24 +278,24 @@ describe("snor sessions card", () => {
           dir: "/home/x/Projects/muis",
           active: true,
           tabs: [
-            { title: "Terminal 2", cwd: "/home/x/Projects/muis", state: "working", active: true },
-            { title: "fish", cwd: "/home/x" },
+            { id: "t2", title: "Terminal 2", cwd: "/home/x/Projects/muis", state: "working", active: true },
+            { id: "t3", title: "fish", cwd: "/home/x" },
           ],
         },
         {
           name: "veldmuis",
           dir: "/home/x/Projects/veldmuis",
-          tabs: [{ title: "agent", cwd: "/home/x/Projects/veldmuis", state: "blocked" }],
+          tabs: [{ id: "t5", title: "agent", cwd: "/home/x/Projects/veldmuis", state: "blocked" }],
         },
       ],
     });
     expect(card.chips).toEqual(["2 sessions", "3 tabs"]);
     expect(card.text).toContain("muis sessions (2), 3 tabs total:");
     expect(card.text).toContain("- muis (2 tabs, current) — /home/x/Projects/muis");
-    expect(card.text).toContain("  * Terminal 2 — /home/x/Projects/muis — working");
-    expect(card.text).toContain("  - fish — /home/x");
+    expect(card.text).toContain("  * t2 Terminal 2 — /home/x/Projects/muis — working");
+    expect(card.text).toContain("  - t3 fish — /home/x");
     expect(card.text).toContain("- veldmuis (1 tab) — /home/x/Projects/veldmuis");
-    expect(card.text).toContain("  - agent — /home/x/Projects/veldmuis — blocked");
+    expect(card.text).toContain("  - t5 agent — /home/x/Projects/veldmuis — blocked");
   });
 
   it("says so when there is nothing to summarise", () => {
@@ -313,5 +316,58 @@ describe("snor sessions card", () => {
     });
     expect(card.text).toContain("… 8 more sessions");
     expect(card.text.split("… 5 more tabs").length - 1).toBe(2);
+  });
+});
+
+describe("snor actions", () => {
+  it("pulls one action out of the reply and keeps the rest", () => {
+    const parsed = parseSnorAction(
+      'Tab t3 is blocked. I would resend the prompt.\n\n```json\n{"do":"send","tab":"t3","text":"continue"}\n```',
+    );
+    expect(parsed.action).toEqual({ do: "send", tab: "t3", text: "continue" });
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.text).toBe("Tab t3 is blocked. I would resend the prompt.");
+  });
+
+  it("leaves ordinary code fences and plain JSON alone", () => {
+    const reply = 'Run this:\n\n```sh\ncargo test\n```\n\n{"do":"send"}';
+    expect(parseSnorAction(reply)).toEqual({ text: reply, action: null });
+    const unrelated = '```json\n{"name":"x"}\n```';
+    expect(parseSnorAction(unrelated)).toEqual({ text: unrelated, action: null });
+  });
+
+  it("reports a block it cannot trust instead of running it", () => {
+    const unknown = parseSnorAction('```json\n{"do":"rm","tab":"t3"}\n```');
+    expect(unknown.action).toBeNull();
+    expect(unknown.error).toMatch(/unknown action/);
+    expect(unknown.text).toBe("");
+
+    const long = parseSnorAction(
+      '```json\n' + JSON.stringify({ do: "send", tab: "t3", text: "x".repeat(SNOR_MAX_ACTION_TEXT + 1) }) + '\n```',
+    );
+    expect(long.action).toBeNull();
+    expect(long.error).toMatch(/longer than/);
+  });
+
+  it("validates each verb", () => {
+    expect(parseSnorAction('```json\n{"do":"tab","session":"muis","cwd":"/repo"}\n```').action).toEqual({
+      do: "tab",
+      session: "muis",
+      cwd: "/repo",
+    });
+    expect(parseSnorAction('```json\n{"do":"focus","tab":"t3"}\n```').action).toEqual({
+      do: "focus",
+      tab: "t3",
+    });
+    expect(parseSnorAction('```json\n{"do":"send","tab":" ","text":"x"}\n```').error).toMatch(/tab is required/);
+    expect(parseSnorAction('```json\n{"do":"tab"}\n```').error).toMatch(/session is required/);
+  });
+
+  it("describes an action for the approval card", () => {
+    expect(describeSnorAction({ do: "send", tab: "t3", text: "x" })).toBe("send a line to tab t3");
+    expect(describeSnorAction({ do: "tab", session: "muis", cwd: "/repo" })).toBe(
+      "open a tab in session muis at /repo",
+    );
+    expect(describeSnorAction({ do: "focus", tab: "t2" })).toBe("focus tab t2");
   });
 });

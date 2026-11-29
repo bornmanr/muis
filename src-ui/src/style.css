@@ -449,3 +449,14 @@ button.snor-chip:hover{border-color:var(--accent); color:var(--accent)}
 /* History hits are read-only and possibly from a closed session: dimmer
    crumb, same row shape as the live results above them. */
 .r-item.history .r-crumb{color:var(--dim)}
+/* Snor proposes a window action; nothing runs until Run is clicked. */
+.snor-action{display:flex; flex-direction:column; gap:6px; border:1px solid var(--border-dark); border-radius:4px; background:#232629; padding:8px}
+.snor-action-head{color:var(--fg)}
+.snor-action-detail{color:var(--dim); font-size:11px; line-height:1.35}
+.snor-action-text{margin:0; max-height:140px; overflow:auto; background:#1b1e20; border-radius:3px; padding:6px; font:11px var(--mono,monospace); color:var(--dim); white-space:pre-wrap; word-break:break-word}
+.snor-action-buttons{display:flex; gap:6px}
+.snor-action-buttons .btn{padding:4px 10px; flex:0 0 auto}
+.snor-action-state{font-size:11px; color:var(--dim)}
+.snor-action-state.ran{color:#9ece6a}
+.snor-action-state.failed,.snor-action-note{color:var(--red)}
+.snor-action-note{font-size:11px; margin-top:3px}

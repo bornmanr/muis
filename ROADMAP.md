@@ -59,6 +59,9 @@ Legend: `[x]` settled+locked · `[~]` decided, needs test · `[ ]` open.
       with resume and sha256 checks; weights are never bundled
 - [x] Snor `/todos` and `/sessions` read the opencode index pushed by
       the muis plugin (`todo.updated` -> `muis-agent --todo-done/--todo-total`)
+- [x] Snor actions: one approval-gated verb per reply (`tab`, `focus`,
+      `send`), rendered as a card with the exact target and text; `send`
+      refuses plain shells and nothing runs without a click
 
 ## Queue (agreed, in order)
 

@@ -14,6 +14,15 @@ export interface SnorTurn {
   context?: string;
   /** Where the attached context came from, for the transcript note. */
   source?: string;
+  /**
+   * Window action the model proposed. Rendered as an approval card and never
+   * serialized: a pending approval must not survive a restart.
+   */
+  action?: SnorAction;
+  /** Set once the user ran or dismissed the action. */
+  actionState?: "ran" | "cancelled" | "failed";
+  /** Result or refusal shown under the card. */
+  actionNote?: string;
 }
 
 export interface SnorHistory {
@@ -136,6 +145,8 @@ export function buildSnorContext(input: SnorContextInput): SnorContext {
 
 /** One tab as offered to the sessions card. */
 export interface SnorSessionTabInfo {
+  /** Stable tab id the model uses in an action block. */
+  id?: string;
   title?: string;
   cwd?: string;
   /** Agent state from the tracker; unknown states are passed through. */
@@ -212,7 +223,7 @@ export function buildSessionsCard(input: SnorSessionsInput): SnorSessionsCard {
     }
     for (const tab of tabs.slice(0, maxTabs)) {
       const fields = [
-        `${tab.active ? "*" : "-"} ${compact(tab.title, SESSION_VERB_CHARS) || "(untitled)"}`,
+        `${tab.active ? "*" : "-"} ${compact(tab.id, 16) || "(no id)"} ${compact(tab.title, SESSION_VERB_CHARS) || "(untitled)"}`,
         compact(tab.cwd, SESSION_VERB_CHARS),
         compact(tab.state ?? "", SESSION_VERB_CHARS),
       ].filter(Boolean);
@@ -246,6 +257,109 @@ export function scrubSecrets(text: string): string {
       "$1[redacted]",
     )
     .replace(/\b([a-z][a-z0-9+.-]*:\/\/[^\s/:@]+):[^\s/@]+@/gi, "$1:[redacted]@");
+}
+
+/**
+ * A window action Snor may propose. The panel renders an approval card and
+ * the user runs it; nothing here executes on its own.
+ */
+export type SnorAction =
+  | { do: "tab"; session: string; cwd?: string }
+  | { do: "focus"; tab: string }
+  | { do: "send"; tab: string; text: string };
+
+export interface SnorParsedReply {
+  /** The reply with the action block removed. */
+  text: string;
+  action: SnorAction | null;
+  /** Set when a block looked like an action but was rejected. */
+  error?: string;
+}
+
+/** Longest line Snor may type into a tab. */
+export const SNOR_MAX_ACTION_TEXT = 2000;
+
+const ACTION_FENCE = /```(?:json)?[ \t]*\r?\n([\s\S]*?)```/g;
+
+/**
+ * Pull the first fenced JSON block that carries a `do` key out of a reply.
+ * Other code blocks — command examples, diffs — are left alone, and a block
+ * that parses but fails validation is reported instead of run.
+ */
+export function parseSnorAction(reply: string): SnorParsedReply {
+  const source = reply ?? "";
+  ACTION_FENCE.lastIndex = 0;
+  for (let match = ACTION_FENCE.exec(source); match; match = ACTION_FENCE.exec(source)) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(match[1]);
+    } catch {
+      continue;
+    }
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    if (!("do" in (raw as Record<string, unknown>))) continue;
+    const text = stripActionBlock(source, match[0]);
+    const parsed = validateAction(raw as Record<string, unknown>);
+    return parsed.ok ? { text, action: parsed.action } : { text, action: null, error: parsed.error };
+  }
+  return { text: source, action: null };
+}
+
+function stripActionBlock(source: string, block: string): string {
+  const at = source.indexOf(block);
+  const without = at < 0 ? source : source.slice(0, at) + source.slice(at + block.length);
+  return without.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/** Field text: trimmed, non-empty, capped, no NUL. */
+type Field = { ok: true; value: string } | { ok: false; error: string };
+
+function field(value: unknown, max: number, name: string): Field {
+  if (value === undefined || value === null) return { ok: false, error: `${name} is required` };
+  if (typeof value !== "string") return { ok: false, error: `${name} must be a string` };
+  const text = value.trim();
+  if (!text) return { ok: false, error: `${name} is required` };
+  if (text.includes("\u0000")) return { ok: false, error: `${name} contains a NUL byte` };
+  if (text.length > max) return { ok: false, error: `${name} is longer than ${max} characters` };
+  return { ok: true, value: text };
+}
+
+type Validated = { ok: true; action: SnorAction } | { ok: false; error: string };
+
+function validateAction(raw: Record<string, unknown>): Validated {
+  const verb = raw.do;
+  if (verb === "tab") {
+    const session = field(raw.session, 64, "session");
+    if (!session.ok) return session;
+    if (raw.cwd === undefined || raw.cwd === null || raw.cwd === "") {
+      return { ok: true, action: { do: "tab", session: session.value } };
+    }
+    const cwd = field(raw.cwd, 512, "cwd");
+    if (!cwd.ok) return cwd;
+    return { ok: true, action: { do: "tab", session: session.value, cwd: cwd.value } };
+  }
+  if (verb === "focus") {
+    const tab = field(raw.tab, 64, "tab");
+    if (!tab.ok) return tab;
+    return { ok: true, action: { do: "focus", tab: tab.value } };
+  }
+  if (verb === "send") {
+    const tab = field(raw.tab, 64, "tab");
+    if (!tab.ok) return tab;
+    const text = field(raw.text, SNOR_MAX_ACTION_TEXT, "text");
+    if (!text.ok) return text;
+    return { ok: true, action: { do: "send", tab: tab.value, text: text.value } };
+  }
+  return { ok: false, error: `unknown action: ${String(verb)}` };
+}
+
+/** One-line summary of an action for the approval card. */
+export function describeSnorAction(action: SnorAction): string {
+  if (action.do === "tab") {
+    return `open a tab in session ${action.session}${action.cwd ? ` at ${action.cwd}` : ""}`;
+  }
+  if (action.do === "focus") return `focus tab ${action.tab}`;
+  return `send a line to tab ${action.tab}`;
 }
 
 /** Compose the user message: their prompt plus the attached context. */

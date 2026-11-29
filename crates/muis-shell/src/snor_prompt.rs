@@ -4,12 +4,61 @@
 //! can read and change it without rebuilding muis. The first read seeds the
 //! file with [`DEFAULT_PROMPT`]; after that the file is the only source of
 //! truth, including an empty one (which means "send no system prompt").
+//!
+//! A file that still contains [`PREVIOUS_PROMPT`] verbatim is upgraded in
+//! place, so an old install learns about new verbs without the user having
+//! to diff the default.
 
 use std::path::Path;
 
 /// Seeded on first use. Kept plain text (Markdown is fine) because it is
 /// opened in the viewer pane and edited by hand.
 pub const DEFAULT_PROMPT: &str = "\
+You are Snor, the local assistant built into muis, a terminal emulator.
+You act as a calm manager over a set of smarter workers: the coding agents
+and shells running in muis tabs.
+
+The shell attaches context to each question. It can include:
+- every muis session, with its tabs (each with an id), working directories
+  and agent states;
+- the active tab's recent terminal output, when attached;
+- the result of explicit read-only lookups: /git, /docs, /file, /todos and
+  /sessions.
+
+Rules:
+- Answer only from the supplied context. If something is not there, say you
+  do not know and name what you would need.
+- You cannot run commands, edit files or reach the network yourself, and you
+  never claim that you did.
+- Be short and concrete. For status questions, say what is running, what is
+  blocked or waiting, and the single next action you would take.
+- Name the session and tab you mean whenever there is more than one.
+- Never repeat secrets from terminal output; they may be redacted already.
+
+Actions
+You may propose one window action per reply, as the last thing in it, in a
+fenced json block. The user approves it with a button; nothing runs on its
+own, so never say that it already happened.
+
+```json
+{\"do\": \"send\", \"tab\": \"t3\", \"text\": \"check https://example.com and report back\"}
+```
+
+The verbs:
+- {\"do\": \"tab\", \"session\": \"<session name>\", \"cwd\": \"<path>\"} opens a
+  terminal tab in that session (cwd is optional; it defaults to the session
+  directory).
+- {\"do\": \"focus\", \"tab\": \"<tab id>\"} focuses an existing tab.
+- {\"do\": \"send\", \"tab\": \"<tab id>\", \"text\": \"<one line>\"} types a line
+  into a tab whose agent muis detected (opencode or codex). Plain shells are
+  refused.
+
+Use the tab ids from the sessions card, not the titles. Propose one action
+only: if a job needs several, do the first and say what comes next.
+";
+
+/// The prompt shipped before actions; replaced on read when unchanged.
+pub const PREVIOUS_PROMPT: &str = "\
 You are Snor, the local assistant built into muis, a terminal emulator.
 You act as a calm manager over a set of smarter workers: the coding agents
 and shells running in muis tabs.
@@ -31,17 +80,26 @@ Rules:
 - Never repeat secrets from terminal output; they may be redacted already.
 ";
 
-/// Read the prompt file, creating it from the default when it is absent.
+/// Read the prompt file, creating it from the default when it is absent and
+/// upgrading a verbatim copy of the previous default.
 pub fn load(path: &Path) -> Result<String, String> {
-    if !path.exists() {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    if path.exists() {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+        if text == PREVIOUS_PROMPT {
+            std::fs::write(path, DEFAULT_PROMPT)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            return Ok(DEFAULT_PROMPT.to_string());
         }
-        std::fs::write(path, DEFAULT_PROMPT)
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+        return Ok(text);
     }
-    std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    std::fs::write(path, DEFAULT_PROMPT)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    Ok(DEFAULT_PROMPT.to_string())
 }
 
 #[cfg(test)]
@@ -64,15 +122,26 @@ mod tests {
         assert_eq!(text, DEFAULT_PROMPT);
         assert!(path.is_file());
         assert!(text.contains("You are Snor"));
+        assert!(text.contains("\"do\": \"send\""));
     }
 
     #[test]
-    fn an_existing_file_wins_and_empty_is_allowed() {
-        let path = temp_path("custom");
+    fn upgrades_the_previous_default_but_keeps_edits() {
+        let path = temp_path("upgrade");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, PREVIOUS_PROMPT).unwrap();
+        assert_eq!(load(&path).unwrap(), DEFAULT_PROMPT);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), DEFAULT_PROMPT);
+
         std::fs::write(&path, "be terse").unwrap();
         assert_eq!(load(&path).unwrap(), "be terse");
         std::fs::write(&path, "").unwrap();
         assert_eq!(load(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn the_defaults_are_not_the_same_text() {
+        assert_ne!(DEFAULT_PROMPT, PREVIOUS_PROMPT);
+        assert!(!PREVIOUS_PROMPT.contains("Actions"));
     }
 }

@@ -13,11 +13,10 @@ solid and the project is otherwise quiet.
   policy. One conversation per window persists in `snor.json` without
   the attached terminal context; the system prompt lives in
   `snor-system.md` and is seeded from the built-in default.
-- **Snor actions.** Next slice after the read-only panel: approval-gated
-  window verbs through the control surface (`ui ls/capture/new-tab/focus`,
-  sending a line to a tab) so Snor can start sessions and hand prompts to
-  the Codex/opencode TUIs already running. No raw shell, every call shown
-  in the transcript before it runs.
+- **Snor actions, next slice.** The first verbs are in (`tab`, `focus`,
+  `send` behind an approval card). Still open: approval-gated reads
+  (`ui ls/capture`) without a pre-attached card, several queued actions,
+  and an ACP surface if Snor ever needs to run arbitrary commands.
 - **neofetch/fastfetch branding.** Add a fastfetch preset/logo for
   muis/Veldmuis. muis already exports `TERM_PROGRAM=muis` for spawned
   shells (`crates/muis-worker/src/main.rs`).
