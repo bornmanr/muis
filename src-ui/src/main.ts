@@ -742,6 +742,16 @@ if (IN_TAURI) {
 
 /* ---------------- terminals ---------------- */
 
+/**
+ * Tell the worker the pty's new grid size. A TUI only redraws for the size
+ * the pty reports, so every path that changes xterm's grid — layout, font
+ * zoom, whole-window scale — has to land here as well.
+ */
+function sendPtySize(sessionId: string, tab: Tab, cols: number, rows: number): void {
+  if (!BACKEND) return;
+  void client.resize(sessionId, tab.id, cols, rows).catch(() => {});
+}
+
 /** Size the shown surface once layout settles, retrying a few frames. */
 function fitShown(sessionId: string, tab: Tab, view: TabView): void {
   const w = window as unknown as { __muisErrors?: string[] };
@@ -751,10 +761,12 @@ function fitShown(sessionId: string, tab: Tab, view: TabView): void {
       const dims = view.fit.proposeDimensions();
       if (dims && dims.cols >= 2 && dims.rows >= 2) {
         if (dims.cols !== view.term.cols || dims.rows !== view.term.rows) {
+          // term.resize fires onResize, which already tells the worker.
           view.term.resize(dims.cols, dims.rows);
-        }
-        if (BACKEND) {
-          void client.resize(sessionId, tab.id, view.term.cols, view.term.rows).catch(() => {});
+        } else {
+          // Grid already right, but the pty may still be at its spawn size:
+          // the resize sent before the pty existed was dropped by the daemon.
+          sendPtySize(sessionId, tab, dims.cols, dims.rows);
         }
         return;
       }
@@ -885,6 +897,11 @@ function ensureView(sessionId: string, tab: Tab): TabView {
   const fit = new FitAddon();
   term.loadAddon(fit);
   term.open(surface);
+
+  // Font/window zoom changes the grid without touching the DOM box, so the
+  // ResizeObserver above never sees it. Push every grid change to the pty, or
+  // a TUI (opencode, codex) keeps drawing at the width it was spawned with.
+  term.onResize(({ cols, rows }) => sendPtySize(sessionId, tab, cols, rows));
 
   // OSC 8 hyperlinks: activate opens http(s) URLs in the browser.
   term.options.linkHandler = {

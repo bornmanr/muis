@@ -268,3 +268,121 @@ xvfb-run -a -s "-screen 0 1280x800x24" bash -Eeuo pipefail -c '
 
   echo "PASS: restored agent tab keeps its waiting mark"
 '
+
+# ---------------------------------------------------------------------------
+# Zoom pass. Ctrl+=/- changes the terminal font, which changes xterm's grid
+# without changing the DOM box, so the ResizeObserver never fires. The pty has
+# to be told anyway: a full-screen TUI (opencode, codex) only redraws for the
+# size the pty reports, and keeping the old one is exactly the "zoom does not
+# resize the agent" bug. The tab reports `stty size`, so this compares the pty
+# grid before and after a zoom.
+#
+# Needs xdotool to deliver the shortcut; the release-only key path is what the
+# frontend sees from a real keyboard, so no test hook is added for it.
+# ---------------------------------------------------------------------------
+if ! command -v xdotool >/dev/null 2>&1; then
+  echo "note: xdotool not installed; skipping the zoom pty-resize check"
+else
+  ZOOM_LOG="$RUN_DIR/zoom.log"
+  ZOOM_SIZES="$RUN_DIR/zoom-sizes"
+  ZOOM_STATE="$RUN_DIR/zoom-state"
+  ZOOM_RT="$RUN_DIR/zoom-rt"
+  : >"$ZOOM_SIZES"
+  mkdir -p "$ZOOM_STATE" "$ZOOM_RT"
+  export ZOOM_LOG ZOOM_SIZES ZOOM_STATE ZOOM_RT
+  export MUIS_TEST_COMMAND="bash -c 'while :; do stty size >> $ZOOM_SIZES; sleep 0.2; done'"
+
+  xvfb-run -a -s "-screen 0 1280x800x24" bash -Eeuo pipefail -c '
+    # A private runtime dir keeps the daemon session in this pass, instead of
+    # attaching to a muis (or an earlier pass) already holding the tab ids.
+    export XDG_STATE_HOME="$ZOOM_STATE"
+    export XDG_RUNTIME_DIR="$ZOOM_RT"
+    "$INSTALL_DIR/muis" >"$ZOOM_LOG" 2>&1 &
+    app_pid=$!
+    cleanup() {
+      kill -TERM "$app_pid" 2>/dev/null || true
+      for _ in $(seq 1 30); do
+        kill -0 "$app_pid" 2>/dev/null || break
+        sleep 0.1
+      done
+      kill -KILL "$app_pid" 2>/dev/null || true
+      wait "$app_pid" 2>/dev/null || true
+    }
+    trap cleanup EXIT
+
+    deadline=$((SECONDS + 40))
+    while (( SECONDS < deadline )); do
+      grep -Fq "initial-render-complete" "$ZOOM_LOG" && break
+      kill -0 "$app_pid" 2>/dev/null || { echo "muis exited; see $ZOOM_LOG" >&2; exit 1; }
+      sleep 0.2
+    done
+    grep -Fq "initial-render-complete" "$ZOOM_LOG" || { echo "no initial render" >&2; exit 1; }
+
+    # Last grid the pty reported; blank when the tab has not printed one yet.
+    pty_size() { tail -1 "$ZOOM_SIZES" 2>/dev/null | tr -d "\n"; }
+
+    wait_size() { # wait_size <what>: wait until two reads agree
+      local what=$1 previous="" current="" stable=0
+      local deadline=$((SECONDS + 30))
+      while (( SECONDS < deadline )); do
+        current=$(pty_size)
+        if [[ -n "$current" && "$current" == "$previous" ]]; then
+          (( ++stable >= 3 )) && return 0
+        else
+          stable=0
+        fi
+        previous=$current
+        sleep 0.4
+      done
+      echo "the pty never reported a stable size ($what)" >&2
+      echo "test artifacts: $RUN_DIR" >&2
+      exit 1
+    }
+
+    sleep 5
+    wait_size startup
+    before=$(pty_size)
+    wid=$(xdotool search --onlyvisible --name "muis" | head -1)
+    if [[ -z "$wid" ]]; then
+      echo "xdotool found no muis window to send the zoom shortcut to" >&2
+      exit 1
+    fi
+    xdotool windowactivate --sync "$wid" 2>/dev/null || true
+    xdotool windowfocus --sync "$wid" 2>/dev/null || true
+
+    xdotool key --clearmodifiers ctrl+equal
+    sleep 1
+    wait_size "after one zoom-in"
+    first=$(pty_size)
+    if [[ "$first" == "$before" ]]; then
+      echo "the pty stayed at $before after zooming in: the TUI cannot redraw" >&2
+      echo "test artifacts: $RUN_DIR" >&2
+      exit 1
+    fi
+
+    # A second step catches the one-step lag this bug had: the grid changed in
+    # xterm but the pty kept the grid from the previous font size.
+    xdotool key --clearmodifiers ctrl+equal
+    sleep 1
+    wait_size "after two zoom-ins"
+    second=$(pty_size)
+    if [[ "$second" == "$first" ]]; then
+      echo "the pty stayed at $first on the second zoom-in: it is lagging the font" >&2
+      echo "test artifacts: $RUN_DIR" >&2
+      exit 1
+    fi
+
+    xdotool key --clearmodifiers ctrl+0
+    sleep 1
+    wait_size "after zoom reset"
+    reset=$(pty_size)
+    if [[ "$reset" != "$before" ]]; then
+      echo "zoom reset left the pty at $reset instead of $before" >&2
+      echo "test artifacts: $RUN_DIR" >&2
+      exit 1
+    fi
+
+    echo "PASS: pty follows the terminal zoom ($before -> $first -> $second -> $reset)"
+    echo "Artifacts: $RUN_DIR"
+  '
+fi
