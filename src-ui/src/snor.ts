@@ -255,6 +255,125 @@ export function snorPrompt(text: string, context: string): string {
   return `${prompt}\n\n${context}`;
 }
 
+/** One message as llama-server's chat endpoint receives it. */
+export interface SnorChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
+
+/** Hard cap for the context attached to a single prompt. */
+export const SNOR_MAX_ATTACHED_CHARS = 12000;
+
+/** Rough chars-per-token for the English and code Snor sees. */
+export const SNOR_CHARS_PER_TOKEN = 4;
+
+/** Room requested in `max_tokens`; kept in sync with the shell. */
+export const SNOR_ANSWER_TOKENS = 1024;
+
+/** Prompt tokens kept free for the chat template and tokenizer drift. */
+export const SNOR_BUDGET_MARGIN = 256;
+
+export function estimateSnorTokens(text: string): number {
+  return Math.ceil(text.length / SNOR_CHARS_PER_TOKEN);
+}
+
+export interface SnorRequestPlan {
+  messages: SnorChatMessage[];
+  /** Oldest turns left out so the prompt fits the context window. */
+  dropped: number;
+  /** Characters of attached context cut to fit. */
+  clipped: number;
+  /** Estimated tokens of the request, system prompt included. */
+  tokens: number;
+}
+
+/**
+ * Build the exact message list for one turn.
+ *
+ * The request has to fit the engine's context window: llama-server
+ * answers 400 once the prompt is over it, and because the conversation
+ * only grows that failure never clears on its own. Only the newest user
+ * turn keeps its attached context — re-sending the context of every
+ * earlier turn is what blew the window in the first place. If the
+ * history still does not fit, the oldest turns are dropped, then the
+ * attached context is clipped. The newest turn is always kept.
+ */
+export function planSnorRequest(input: {
+  turns: SnorTurn[];
+  system?: string;
+  /** llama-server context size in tokens; 0 or missing disables the check. */
+  ctxSize?: number;
+  answerTokens?: number;
+}): SnorRequestPlan {
+  const turns = input.turns.filter(
+    (turn) => turn.role === "user" || turn.text.trim().length > 0,
+  );
+  const system = input.system?.trim() ?? "";
+  const ctxSize = input.ctxSize ?? 0;
+  const answerTokens = Math.min(input.answerTokens ?? SNOR_ANSWER_TOKENS, Math.floor(ctxSize / 2));
+  const budget =
+    ctxSize > 0
+      ? Math.max(
+          Math.floor(ctxSize / 4),
+          ctxSize - answerTokens - SNOR_BUDGET_MARGIN - estimateSnorTokens(system),
+        )
+      : Number.POSITIVE_INFINITY;
+
+  let lastUser = -1;
+  for (let i = turns.length - 1; i >= 0; i--) {
+    if (turns[i].role === "user") {
+      lastUser = i;
+      break;
+    }
+  }
+
+  const newest: SnorChatMessage[] = [];
+  let clipped = 0;
+  let dropped = 0;
+  let used = 0;
+
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    const isNewestUser = i === lastUser;
+    let context = isNewestUser ? (turn.context ?? "") : "";
+    if (context.length > SNOR_MAX_ATTACHED_CHARS) {
+      clipped += context.length - SNOR_MAX_ATTACHED_CHARS;
+      context = context.slice(-SNOR_MAX_ATTACHED_CHARS);
+    }
+    let content = turn.role === "user" ? snorPrompt(turn.text, context) : turn.text;
+
+    if (!isNewestUser && estimateSnorTokens(content) > budget - used) {
+      dropped = i + 1;
+      break;
+    }
+
+    // The newest turn is always sent; if it alone is too big, keep the
+    // tails of its context and text instead of failing the request.
+    const room = Math.max(0, Math.floor((budget - used) * SNOR_CHARS_PER_TOKEN));
+    if (content.length > room) {
+      if (context) {
+        const keep = Math.max(0, room - snorPrompt(turn.text, "").length - 2);
+        if (keep < context.length) {
+          clipped += context.length - keep;
+          context = context.slice(-keep);
+          content = snorPrompt(turn.text, context);
+        }
+      }
+      if (content.length > room) content = room > 0 ? content.slice(-room) : "";
+    }
+
+    used += estimateSnorTokens(content);
+    newest.push({ role: turn.role, content });
+  }
+
+  return {
+    messages: newest.reverse(),
+    dropped,
+    clipped,
+    tokens: used + estimateSnorTokens(system),
+  };
+}
+
 export type SnorSlash =
   | { command: "git"; arg: string }
   | { command: "docs"; arg: string }

@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 import {
+  SNOR_MAX_ATTACHED_CHARS,
   SNOR_MAX_CONTEXT_CHARS,
   SNOR_MAX_SAVED_TURNS,
   buildSessionsCard,
   buildSnorContext,
+  estimateSnorTokens,
   formatBytes,
   scrubSecrets,
   parseSnorHistory,
   parseSnorSlash,
+  planSnorRequest,
   serializeSnorHistory,
   snorModelName,
   snorPrompt,
@@ -161,6 +164,81 @@ describe("snor history", () => {
     const saved = parseSnorHistory(serializeSnorHistory([["w", turns]])).conversations.w;
     expect(saved).toHaveLength(SNOR_MAX_SAVED_TURNS);
     expect(saved[saved.length - 1].text).toBe(`t${turns.length - 1}`);
+  });
+});
+
+describe("snor request budget", () => {
+  const turns = (): SnorTurn[] => [
+    { role: "user", text: "first", context: "first context" },
+    { role: "assistant", text: "first answer" },
+    { role: "user", text: "second", context: "second context" },
+  ];
+
+  it("attaches context to the newest turn only", () => {
+    const plan = planSnorRequest({ turns: turns(), system: "system" });
+    expect(plan.messages).toEqual([
+      { role: "user", content: "first" },
+      { role: "assistant", content: "first answer" },
+      { role: "user", content: "second\n\nsecond context" },
+    ]);
+    expect(plan.dropped).toBe(0);
+    expect(plan.clipped).toBe(0);
+  });
+
+  it("skips empty assistant placeholders", () => {
+    const plan = planSnorRequest({
+      turns: [...turns(), { role: "assistant", text: "" }],
+      system: "",
+    });
+    expect(plan.messages[plan.messages.length - 1]).toEqual({
+      role: "user",
+      content: "second\n\nsecond context",
+    });
+    expect(plan.messages).toHaveLength(3);
+  });
+
+  it("caps a single attached context", () => {
+    const plan = planSnorRequest({
+      turns: [{ role: "user", text: "read this", context: "x".repeat(40000) }],
+      system: "",
+    });
+    expect(plan.clipped).toBe(40000 - SNOR_MAX_ATTACHED_CHARS);
+    expect(plan.messages[0].content).toHaveLength(
+      "read this".length + 2 + SNOR_MAX_ATTACHED_CHARS,
+    );
+  });
+
+  it("drops the oldest turns once history no longer fits", () => {
+    const plan = planSnorRequest({
+      turns: [
+        { role: "user", text: "a".repeat(4000), context: "old context" },
+        { role: "assistant", text: "b".repeat(4000) },
+        { role: "user", text: "newest" },
+      ],
+      system: "system",
+      ctxSize: 2048,
+    });
+    // Budget is 2048 - 1024 answer - 256 margin - 2 system tokens.
+    expect(plan.messages).toEqual([{ role: "user", content: "newest" }]);
+    expect(plan.dropped).toBe(2);
+  });
+
+  it("always sends the newest turn and clips it instead of failing", () => {
+    const plan = planSnorRequest({
+      turns: [{ role: "user", text: "prompt", context: "y".repeat(8000) }],
+      system: "",
+      ctxSize: 200,
+    });
+    expect(plan.messages).toHaveLength(1);
+    expect(plan.messages[0].content).toContain("prompt");
+    expect(plan.messages[0].content.length).toBeLessThan(200 * 4);
+    expect(plan.clipped).toBeGreaterThan(0);
+  });
+
+  it("estimates tokens from text length", () => {
+    expect(estimateSnorTokens("")).toBe(0);
+    expect(estimateSnorTokens("abcd")).toBe(1);
+    expect(estimateSnorTokens("abcde")).toBe(2);
   });
 });
 
