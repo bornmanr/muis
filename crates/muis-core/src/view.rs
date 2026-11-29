@@ -307,13 +307,21 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader};
 
-    /// One connection; retried once because a loopback reset mid-body is a
-    /// test-harness flake, not a viewer bug.
+    /// One connection, retried a few times: a loopback reset mid-body is a
+    /// test-harness flake, not a viewer bug. The server closes immediately on
+    /// a rejection, so the client's write can race the close on every attempt.
     fn get(port: u16, target: &str) -> (String, String) {
-        match try_get(port, target) {
-            Ok(value) => value,
-            Err(_) => try_get(port, target).expect("second attempt"),
+        let mut last = None;
+        for _ in 0..5 {
+            match try_get(port, target) {
+                Ok(value) => return value,
+                Err(e) => {
+                    last = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+            }
         }
+        panic!("request failed after 5 attempts: {last:?}");
     }
 
     fn try_get(port: u16, target: &str) -> std::io::Result<(String, String)> {
