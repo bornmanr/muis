@@ -360,7 +360,17 @@ impl SnorEngine {
             .send()
             .map_err(|e| format!("cannot reach llama-server: {e}"))?;
         if !resp.status().is_success() {
-            return Err(format!("llama-server returned {}", resp.status()));
+            let status = resp.status();
+            // llama-server explains its refusals in the body (context
+            // overflow, bad template, ...); keep that text, or the panel
+            // shows an opaque "400 Bad Request".
+            let detail = resp.text().unwrap_or_default();
+            let detail: String = detail.trim().chars().take(300).collect();
+            return Err(if detail.is_empty() {
+                format!("llama-server returned {status}")
+            } else {
+                format!("llama-server returned {status}: {detail}")
+            });
         }
 
         let mut reader = BufReader::new(resp);

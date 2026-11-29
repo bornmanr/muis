@@ -24,7 +24,7 @@ import { QueryHistory } from "./history";
 import { WorkerClient, type Transport } from "./worker";
 import { SearchController } from "./search";
 import { SidePanelRegistry } from "./panels";
-import { buildSessionsCard, buildSnorContext, formatBytes, parseSnorHistory, parseSnorSlash, scrubSecrets, serializeSnorHistory, snorModelName, snorPrompt, snorStateLabel, type SnorTurn } from "./snor";
+import { buildSessionsCard, buildSnorContext, formatBytes, parseSnorHistory, parseSnorSlash, planSnorRequest, scrubSecrets, serializeSnorHistory, snorModelName, snorStateLabel, type SnorTurn } from "./snor";
 import { newActivityState, isTabBusy, anyTabBusy, forgetTab } from "./activity";
 import { OscParser, type NotifyEvent } from "./osc";
 import { CommandTracker, tabLabel as tabLabelOf } from "./commandbar";
@@ -2447,11 +2447,13 @@ async function snorSend(): Promise<void> {  const text = snorInputEl?.value.trim
         }),
       );
     }
+    const plan = planSnorRequest({
+      turns: conversation.slice(0, -1),
+      system: snorPromptText,
+      ctxSize: cfg.snor.contextSize,
+    });
     const request = {
-      messages: conversation.slice(0, -1).map((turn) => ({
-        role: turn.role,
-        content: turn.role === "user" ? snorPrompt(turn.text, turn.context ?? "") : turn.text,
-      })),
+      messages: plan.messages,
       system: snorPromptText,
       temperature: cfg.snor.temperature,
     };
