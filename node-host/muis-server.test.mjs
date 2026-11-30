@@ -1,9 +1,8 @@
 /**
  * End-to-end tests for the JavaScript host: the real server, a real WebSocket,
- * and a real pty (node-pty), the same way the Rust host is tested.
- *
- * Unix-only because the assertions write to `/bin/sh`; the code under test is
- * shared.
+ * and a real pty (node-pty), the same way the Rust host is tested. The shell
+ * and notify transport pick the platform's native form (POSIX sockets on
+ * Linux/macOS, named pipes and ConPTY on Windows).
  */
 
 import assert from "node:assert/strict";
@@ -19,6 +18,12 @@ import WebSocket from "ws";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const UNIX = process.platform !== "win32";
+const IS_WIN = !UNIX;
+const TEST_SHELL = IS_WIN
+  ? process.env.ComSpec || "C:\\Windows\\System32\\cmd.exe"
+  : "/bin/sh";
+const TEST_CWD = os.tmpdir();
+const ECHO_LINE = IS_WIN ? "echo muis-node-ok\r\n" : "printf 'muis-node-ok\\n'\n";
 
 const SOCKET_NAME = `muis-node-test-${process.pid}`;
 let child;
@@ -129,6 +134,23 @@ test("answers commands and refuses a wrong token", async () => {
 test("rejects an unknown command", async () => {
   const { status } = await http("POST", `/rpc/nope?t=${token}`, "{}");
   assert.equal(status, 500);
+});
+
+test("reports its identity without a token", async () => {
+  const { status, body } = await http("GET", "/identity");
+  assert.equal(status, 200);
+  const identity = JSON.parse(body);
+  assert.equal(identity.app, "muis");
+  assert.equal(identity.host, "node");
+  assert.equal(identity.port, port);
+  assert.ok(!body.includes(token), "identity must not leak the run token");
+});
+
+test("the codex hook delivery check reaches the host", async () => {
+  const { status, body } = await http("POST", `/rpc/codex_hook_check?t=${token}`, "{}");
+  assert.equal(status, 200);
+  const result = JSON.parse(body);
+  assert.equal(result.ok, true, `hook check: ${body}`);
 });
 
 test("lists codex rollouts for resume", async () => {
@@ -273,7 +295,7 @@ test("attaches to a daemon and detaches without stopping", { skip: !UNIX }, asyn
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test("runs a real shell over the websocket", { skip: !UNIX }, async () => {
+test("runs a real shell over the websocket", async () => {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?t=${token}`);
   await new Promise((resolve, reject) => {
     socket.once("open", resolve);
@@ -291,8 +313,8 @@ test("runs a real shell over the websocket", { skip: !UNIX }, async () => {
       line: JSON.stringify({
         type: "spawn",
         pty_id: "t1",
-        shell: "/bin/sh",
-        cwd: "/tmp",
+        shell: TEST_SHELL,
+        cwd: TEST_CWD,
         cols: 80,
         rows: 24,
       }),
@@ -305,7 +327,7 @@ test("runs a real shell over the websocket", { skip: !UNIX }, async () => {
       line: JSON.stringify({
         type: "write",
         pty_id: "t1",
-        data_b64: Buffer.from("printf 'muis-node-ok\\n'\n").toString("base64"),
+        data_b64: Buffer.from(ECHO_LINE).toString("base64"),
       }),
     }),
   );
@@ -323,7 +345,7 @@ test("runs a real shell over the websocket", { skip: !UNIX }, async () => {
   assert.match(output, /muis-node-ok/, `shell output: ${output}`);
 });
 
-test("the notify CLI reaches the open tab", { skip: !UNIX }, async () => {
+test("the notify CLI reaches the open tab", async () => {
   const socket = new WebSocket(`ws://127.0.0.1:${port}/ws?t=${token}`);
   await new Promise((resolve, reject) => {
     socket.once("open", resolve);
@@ -333,11 +355,17 @@ test("the notify CLI reaches the open tab", { skip: !UNIX }, async () => {
   socket.on("message", (data) => received.push(JSON.parse(String(data))));
 
   const name = `${SOCKET_NAME}-testmode`;
-  const pipe = path.join(os.tmpdir(), `${name}.sock`);
-  for (let i = 0; i < 100 && !fs.existsSync(pipe); i++) {
-    await new Promise((resolve) => setTimeout(resolve, 20));
+  // Windows uses a named pipe; existsSync cannot see one, so rely on the CLI
+  // exit code there instead of polling the filesystem.
+  const pipe = IS_WIN ? `\\\\.\\pipe\\${name}` : path.join(os.tmpdir(), `${name}.sock`);
+  if (!IS_WIN) {
+    for (let i = 0; i < 100 && !fs.existsSync(pipe); i++) {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.ok(fs.existsSync(pipe), `notify socket: ${pipe}`);
+  } else {
+    await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  assert.ok(fs.existsSync(pipe), `notify socket: ${pipe}`);
 
   const thread = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
   const exitCode = await new Promise((resolve) => {
@@ -383,5 +411,108 @@ test("the notify CLI reaches the open tab", { skip: !UNIX }, async () => {
   assert.equal(agent.payload.agent, "codex");
   assert.equal(agent.payload.session, thread);
   assert.equal(agent.payload.directory, home);
+
+  // Lifecycle hooks pass JSON on stdin and must bind a brand-new thread
+  // before its first completed turn.
+  const started = "11111111-2222-4333-8444-555555555555";
+  const hookExit = await new Promise((resolve) => {
+    const cli = spawn(
+      process.execPath,
+      [
+        path.join(HERE, "muis-server.mjs"),
+        "--muis-notify",
+        "--hook",
+        "--body",
+        "started",
+        "--socket",
+        name,
+      ],
+      { stdio: ["pipe", "ignore", "ignore"] },
+    );
+    cli.stdin.end(JSON.stringify({
+      hook_event_name: "SessionStart",
+      session_id: started,
+      cwd: home,
+    }));
+    cli.on("exit", resolve);
+  });
+  assert.equal(hookExit, 0);
+  for (let i = 0; i < 100 && !received.some((f) => f.payload?.session === started); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const startedFrame = received.find((f) => f.payload?.session === started);
+  assert.ok(startedFrame, `no session-start frame: ${JSON.stringify(received)}`);
+  assert.equal(startedFrame.event, "muis-agent-session");
   socket.close();
+});
+
+/** Start one independent host for a test that needs its own state directory. */
+async function startIsolatedHost(dir) {
+  const dist = path.join(dir, "dist");
+  fs.mkdirSync(dist, { recursive: true });
+  fs.writeFileSync(path.join(dist, "index.html"), "<!doctype html><html></html>");
+  const host = spawn(
+    process.execPath,
+    [path.join(HERE, "muis-server.mjs"), "--no-open", "--port", "0", "--root", dist],
+    {
+      env: {
+        ...process.env,
+        MUIS_HOME: dir,
+        MUIS_SOCKET_NAME: `${SOCKET_NAME}-restore-${Math.random().toString(16).slice(2)}`,
+      },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  const info = await new Promise((resolve, reject) => {
+    let output = "";
+    const timer = setTimeout(() => reject(new Error(`no banner: ${output}`)), 20000);
+    host.stdout.on("data", (chunk) => {
+      output += chunk;
+      const match = output.match(/muis serve: http:\/\/127\.0\.0\.1:(\d+)\/\?t=([0-9a-f]+)/);
+      if (match) {
+        clearTimeout(timer);
+        resolve({ port: Number(match[1]), token: match[2] });
+      }
+    });
+    host.on("exit", (code) => reject(new Error(`host exited ${code}: ${output}`)));
+  });
+  return { host, ...info };
+}
+
+test("saves the layout atomically and restores it after a restart", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "muis-restore-"));
+  const first = await startIsolatedHost(dir);
+  const layout = JSON.stringify({
+    workspaces: [{ id: "w1", name: "home", dir: "/home/user", tabs: [], active: 0 }],
+  });
+  const saved = await fetch(
+    `http://127.0.0.1:${first.port}/rpc/sessions_save?t=${first.token}`,
+    { method: "POST", body: JSON.stringify({ json: layout }) },
+  );
+  assert.equal(saved.status, 200);
+  const file = path.join(dir, "state", "sessions.json");
+  assert.equal(JSON.parse(fs.readFileSync(file, "utf8")).workspaces[0].id, "w1");
+  assert.equal(
+    fs.readdirSync(path.dirname(file)).some((name) => name.endsWith(".tmp")),
+    false,
+    "atomic save leaves no temp file",
+  );
+  first.host.kill();
+  await new Promise((resolve) => {
+    if (first.host.exitCode !== null) resolve();
+    else first.host.on("exit", resolve);
+  });
+
+  const second = await startIsolatedHost(dir);
+  const loaded = await fetch(
+    `http://127.0.0.1:${second.port}/rpc/sessions_load?t=${second.token}`,
+    { method: "POST", body: "{}" },
+  ).then((r) => r.text());
+  assert.equal(JSON.parse(JSON.parse(loaded)).workspaces[0].id, "w1");
+  second.host.kill();
+  await new Promise((resolve) => {
+    if (second.host.exitCode !== null) resolve();
+    else second.host.on("exit", resolve);
+  });
+  fs.rmSync(dir, { recursive: true, force: true });
 });

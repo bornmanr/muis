@@ -4,7 +4,16 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { isMainModule, needsBuild, newestMtime, serverArgs, wantsNative } from "./launch.mjs";
+import {
+  isMainModule,
+  isMuisIdentity,
+  needsBuild,
+  newestMtime,
+  openNativeWithFallback,
+  probeMuis,
+  serverArgs,
+  wantsNative,
+} from "./launch.mjs";
 
 function tmpdir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), "muis-launch-"));
@@ -68,6 +77,65 @@ test("Windows defaults to the native window and --app/--tab opt out", () => {
   assert.equal(wantsNative({ app: true }, "win32"), false);
   assert.equal(wantsNative({ tab: true }, "win32"), false);
   assert.equal(wantsNative({}, "linux"), false);
+});
+
+test("only a real muis identity is reused on a busy port", async () => {
+  assert.equal(isMuisIdentity({ app: "muis" }), true);
+  assert.equal(isMuisIdentity({ app: "something-else" }), false);
+  assert.equal(isMuisIdentity(null), false);
+  const muis = await probeMuis(7800, {
+    fetchImpl: async () => ({ ok: true, json: async () => ({ app: "muis", port: 7800 }) }),
+  });
+  assert.equal(muis.port, 7800);
+  const other = await probeMuis(7800, {
+    fetchImpl: async () => ({ ok: true, json: async () => ({ app: "vite" }) }),
+  });
+  assert.equal(other, null);
+  const down = await probeMuis(7800, {
+    fetchImpl: async () => { throw new Error("ECONNREFUSED"); },
+  });
+  assert.equal(down, null);
+});
+
+test("a failed native window does not kill the host before the browser fallback", async () => {
+  const created = [];
+  const closed = [];
+  const fallbacks = [];
+  const result = await openNativeWithFallback("http://127.0.0.1:1/", {
+    child: { kill: () => { throw new Error("host must stay up"); } },
+    openWindow: async (_url, handlers) => {
+      created.push(handlers);
+      return {
+        onPageLoad: () => {},
+        onClose: handlers.onClose,
+        close: () => { closed.push(true); handlers.onClose(); },
+      };
+    },
+    wait: async () => false,
+    fallback: (url) => fallbacks.push(url),
+    warn: () => {},
+  });
+  assert.equal(result, null);
+  assert.deepEqual(closed, [true]);
+  assert.deepEqual(fallbacks, ["http://127.0.0.1:1/"]);
+});
+
+test("closing a healthy native window stops the host", async () => {
+  let killed = 0;
+  let closeHandler;
+  const win = await openNativeWithFallback("http://127.0.0.1:1/", {
+    child: { kill: () => { killed += 1; } },
+    openWindow: async (_url, handlers) => {
+      closeHandler = handlers.onClose;
+      return { onPageLoad: () => {}, close: () => {} };
+    },
+    wait: async () => true,
+    fallback: () => {},
+    warn: () => {},
+  });
+  assert.ok(win);
+  closeHandler();
+  assert.equal(killed, 1);
 });
 
 test("native mode tells the server not to open its own window", () => {

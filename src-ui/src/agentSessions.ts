@@ -54,16 +54,31 @@ export function agentKindOf(
   return inferAgentKind(tab.agentSession);
 }
 
-/** Normalize a path for comparison: forward slashes, no trailing slash. */
+/**
+ * Normalize a path for comparison: forward slashes, no trailing slash, and
+ * an upper-case drive letter (Windows does not care about its case).
+ * `C:\Users\Me\` and `c:/users/me` compare equal through `sameDir`.
+ */
 export function normalizeDir(p: string | null | undefined): string {
   if (!p) return "";
-  const s = p.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  let s = p.trim().replace(/\\/g, "/").replace(/\/+$/, "");
+  if (/^[A-Za-z]:/.test(s)) s = `${s[0]!.toUpperCase()}${s.slice(1)}`;
   return s || "/";
 }
 
 /** True for `C:/...` and `//server/share` paths. */
-function isWindowsPath(p: string): boolean {
-  return /^[A-Za-z]:\//.test(p) || p.startsWith("//");
+export function isWindowsPath(p: string | null | undefined): boolean {
+  if (!p) return false;
+  return /^[A-Za-z]:[\\/]/.test(p) || /^[\\/]{2}[^\\/]/.test(p);
+}
+
+/** True when two directories are the same path (not parent/child). */
+export function sameDir(a: string | null | undefined, b: string | null | undefined): boolean {
+  const x = normalizeDir(a);
+  const y = normalizeDir(b);
+  if (!x || !y) return false;
+  if (isWindowsPath(x) && isWindowsPath(y)) return x.toLowerCase() === y.toLowerCase();
+  return x === y;
 }
 
 /** True when two directories are equal or one contains the other. */
@@ -132,20 +147,26 @@ export interface AgentSessionPatch {
  * carries a directory must point at the tab's directory, so an id from
  * another project never latches. A directory-less report is accepted: the
  * TUI plugin's route only carries the id, and it is by definition this tab.
+ *
+ * `direct` marks a report delivered by a hook running inside the tab's own
+ * pty. Such a report is authoritative even after `Set-Location`, so its
+ * directory is stored as the agent cwd while the shell cwd stays untouched.
+ * Global discovery stays scoped and must not pass `direct`.
  */
 export function latchPatch(
   tab: Pick<Tab, "agentKind" | "agentSession" | "agentSessionDir" | "cwd">,
   id: string | null | undefined,
   dir: string | null | undefined,
   agent?: string | null,
+  direct = false,
 ): AgentSessionPatch | null {
   const kind = isAgentKind(agent) ? agent : inferAgentKind(id);
   if (!kind || !validSessionIdFor(kind, id)) return null;
   const directory = dir?.trim() || undefined;
-  if (directory && !dirsCompatible(directory, tab.cwd)) return null;
+  if (directory && !direct && !dirsCompatible(directory, tab.cwd)) return null;
   const sameSession = tab.agentSession === id;
   const sameKind = agentKindOf(tab) === kind;
-  const sameDir = !directory || tab.agentSessionDir === directory;
+  const sameDir = !directory || sameDirOrCompat(tab.agentSessionDir, directory);
   if (sameSession && sameKind && sameDir) return null;
   return {
     agentKind: kind,
@@ -154,40 +175,111 @@ export function latchPatch(
   };
 }
 
-/** argv0 wrappers that do not change which program actually runs. */
-const WRAPPERS = new Set(["sudo", "command", "exec", "env", "nice", "time", "doas"]);
+function sameDirOrCompat(a: string | null | undefined, b: string | null | undefined): boolean {
+  return sameDir(a, b) || normalizeDir(a) === normalizeDir(b);
+}
 
-/** Program basename without a Windows executable suffix. */
+/** argv0 wrappers that do not change which program actually runs. */
+const WRAPPERS = new Set(["sudo", "command", "exec", "env", "nice", "time", "doas", "nohup"]);
+
+/** Package runners that execute the agent named later in the line. */
+const RUNNERS = new Set(["npx", "bunx", "pnpm", "yarn", "npm"]);
+
+/**
+ * Split a shell command line into words without losing quoted paths. Windows
+ * paths keep their backslashes, and an unterminated quote still yields the
+ * text typed so far (the line may be captured before the closing quote).
+ */
+export function splitCommandLine(cmd: string): string[] {
+  const out: string[] = [];
+  let cur = "";
+  let quote: '"' | "'" | null = null;
+  let started = false;
+  for (const ch of cmd.trim()) {
+    if (quote) {
+      if (ch === quote) quote = null;
+      else cur += ch;
+      started = true;
+    } else if (ch === '"' || ch === "'") {
+      quote = ch;
+      started = true;
+    } else if (/\s/.test(ch)) {
+      if (started) out.push(cur);
+      cur = "";
+      started = false;
+    } else {
+      cur += ch;
+      started = true;
+    }
+  }
+  if (started) out.push(cur);
+  return out;
+}
+
+/** Program basename without a Windows executable suffix or npm scope. */
 function programName(cmd: string): string {
-  return (cmd.split(/[\\/]/).pop() ?? "").replace(/\.(exe|cmd|bat)$/i, "");
+  const base = (cmd.split(/[\\/]/).pop() ?? "").replace(/\.(exe|cmd|bat|ps1)$/i, "");
+  return base.replace(/^@[^/\\]+[\\/]/, "").toLowerCase();
 }
 
 /**
  * True when a shell command line launches opencode (possibly through a
- * wrapper or leading assignments). Only argv0 is considered, so
- * `cat opencode.log` does not match.
+ * wrapper or leading assignments). Only the launched program is considered,
+ * so `cat opencode.log` does not match.
  */
 export function isOpencodeCommand(cmd: string | null | undefined): boolean {
   return agentCommandKind(cmd) === "opencode";
 }
 
-/** The agent a command line launches, from argv0 only. */
+/** The agent a command line launches, after wrappers and package runners. */
 export function agentCommandKind(cmd: string | null | undefined): AgentKind | null {
   if (!cmd) return null;
-  const tokens = cmd.trim().split(/\s+/).filter(Boolean);
+  const tokens = splitCommandLine(cmd);
   let i = 0;
+  let runner = false;
   while (i < tokens.length) {
-    const t = tokens[i];
-    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || WRAPPERS.has(t) || t.startsWith("-")) {
+    const t = tokens[i]!;
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || WRAPPERS.has(t.toLowerCase()) || t.startsWith("-")) {
       i++;
       continue;
     }
+    const prog = programName(t);
+    if (runner) {
+      // `npx --yes @openai/codex`, `npm exec -- codex`, `pnpm dlx codex`…
+      // Flags and their values are skipped by basename: the first token that
+      // names an agent wins.
+      if (prog === "opencode") return "opencode";
+      if (prog === "codex") return "codex";
+      if (prog === "claude") return "claude";
+      i++;
+      continue;
+    }
+    if (RUNNERS.has(prog)) {
+      // npx/bunx always execute; the package managers only do so through
+      // their exec/dlx subcommand. `npm install codex` is not a launch.
+      const next = tokens[i + 1]?.toLowerCase();
+      if (prog === "npx" || prog === "bunx" || next === "exec" || next === "dlx" || next === "x") {
+        runner = true;
+        i++;
+        continue;
+      }
+      break;
+    }
+    if (prog === "opencode") return "opencode";
+    if (prog === "codex") return "codex";
+    if (prog === "claude") return "claude";
+    // `cmd /c codex`, `powershell -Command codex`, `sh -c "codex"`.
+    if (prog === "cmd" || prog === "powershell" || prog === "pwsh" || prog === "sh" || prog === "bash" || prog === "zsh" || prog === "fish") {
+      const flag = tokens.slice(i + 1).findIndex((arg) => /^\/[ck]$/i.test(arg) || /^-[cC]$/.test(arg) || arg === "-Command" || arg === "-CommandWithArgs");
+      if (flag >= 0) {
+        const rest = tokens.slice(i + 1 + flag + 1);
+        const nested = agentCommandKind(rest.join(" "));
+        if (nested) return nested;
+      }
+    }
+    // Only argv0 (after wrappers/runners) decides; `echo codex` is not codex.
     break;
   }
-  const prog = programName(tokens[i] ?? "");
-  if (prog === "opencode") return "opencode";
-  if (prog === "codex") return "codex";
-  if (prog === "claude") return "claude";
   return null;
 }
 
@@ -225,6 +317,7 @@ export function applyAgentReport(
   session: string | null | undefined,
   dir: string | null | undefined,
   agent?: string | null,
+  direct = false,
 ): AgentReportResult {
   const ws = workspaces.find((w) => w.tabs.some((t) => t.id === tabId));
   const tab = ws?.tabs.find((t) => t.id === tabId);
@@ -239,7 +332,7 @@ export function applyAgentReport(
     delete tab.agentKind;
     return "cleared";
   }
-  const patch = latchPatch(tab, session, dir, agent);
+  const patch = latchPatch(tab, session, dir, agent, direct);
   if (!patch) return "ignored";
   if (tab.agentSession !== patch.agentSession) delete tab.agentSessionDir;
   tab.agentKind = patch.agentKind;
@@ -326,18 +419,20 @@ export function isInjectedResume(
 
 /**
  * Best codex session for a restored tab: the newest session in the tab's
- * directory that no other tab has claimed. Same-directory sibling tabs get
- * different sessions instead of all resuming the newest one.
+ * directory that no other tab has claimed. An exact directory match wins over
+ * a parent/child match, and siblings get different sessions instead of all
+ * resuming the newest one.
  */
 export function pickCodexSession(
   sessions: AgentSessionInfo[],
   cwd: string,
   claimed: ReadonlySet<string> = new Set(),
 ): string | null {
-  for (const s of sessions) {
-    if (dirsCompatible(s.directory, cwd) && !claimed.has(s.id) && isUuidSessionId(s.id)) {
-      return s.id;
-    }
+  const usable = sessions.filter((s) => isUuidSessionId(s.id) && !claimed.has(s.id));
+  const exact = usable.find((s) => sameDir(s.directory, cwd));
+  if (exact) return exact.id;
+  for (const s of usable) {
+    if (dirsCompatible(s.directory, cwd)) return s.id;
   }
   return null;
 }
@@ -357,6 +452,75 @@ export function resolveCodexSession(
     return tab.agentSession;
   }
   return pickCodexSession(sessions, tab.cwd, claimed);
+}
+
+/** Result of planning one tab's codex restore. */
+export type CodexRestorePlan =
+  | { status: "exact" | "inferred"; id: string }
+  | { status: "ambiguous"; candidates: AgentSessionInfo[] }
+  | { status: "deleted"; id: string }
+  | { status: "missing" }
+  | { status: "unavailable" };
+
+/**
+ * Plan a codex restore without silently substituting a different chat.
+ *
+ * `reserved` holds every id another tab owns. `sessions === null` means the
+ * host could not list rollouts at all: only then may a tab trust an exact
+ * latched id, and `--last` stays a one-per-directory fallback. When the list
+ * is live, a stored id missing from it is deleted, not "probably fine". More
+ * than one matching chat for an id-less tab is ambiguous and needs a user
+ * choice.
+ */
+export function planCodexRestore(
+  tab: Pick<Tab, "agentKind" | "agentSession" | "agentSessionDir" | "cwd">,
+  sessions: AgentSessionInfo[] | null,
+  reserved: ReadonlySet<string> = new Set(),
+): CodexRestorePlan {
+  if (agentKindOf(tab) !== "codex") return { status: "missing" };
+  const own = isUuidSessionId(tab.agentSession) ? tab.agentSession : null;
+  if (sessions === null) {
+    return own ? { status: "exact", id: own } : { status: "unavailable" };
+  }
+  const live = (id: string) => sessions.some((s) => s.id === id && isUuidSessionId(s.id));
+  if (own) {
+    // The stored id is the user's exact choice even when another tab's saved
+    // data got corrupted; `reserved` only stops inference from stealing it.
+    if (live(own)) return { status: "exact", id: own };
+    return { status: "deleted", id: own };
+  }
+  const usable = sessions.filter((s) => isUuidSessionId(s.id) && !reserved.has(s.id));
+  const exact = usable.filter((s) => sameDir(s.directory, tab.cwd));
+  if (exact.length === 1) return { status: "inferred", id: exact[0]!.id };
+  if (exact.length > 1) return { status: "ambiguous", candidates: exact };
+  const near = usable.filter((s) => dirsCompatible(s.directory, tab.cwd));
+  if (near.length === 1) return { status: "inferred", id: near[0]!.id };
+  if (near.length > 1) return { status: "ambiguous", candidates: near };
+  return { status: "missing" };
+}
+
+/** Every exact id saved on any tab, so first-pass inference cannot steal it. */
+export function reservedSessionIds(
+  workspaces: ReadonlyArray<{ tabs: ReadonlyArray<Tab> }>,
+): Set<string> {
+  const ids = new Set<string>();
+  for (const ws of workspaces) {
+    for (const tab of ws.tabs) {
+      if (isUuidSessionId(tab.agentSession)) ids.add(tab.agentSession);
+    }
+  }
+  return ids;
+}
+
+/** The conversation title codex recorded for one thread. */
+export function codexTitleFor(sessions: AgentSessionInfo[], id: string | null | undefined): string {
+  if (!id) return "";
+  return sessions.find((s) => s.id === id)?.title?.trim() ?? "";
+}
+
+/** A short label for a codex tab that has no conversation title yet. */
+export function codexFallbackTitle(kind: AgentKind | null): string {
+  return kind === "codex" ? "Codex" : kind === "claude" ? "Claude" : "Agent";
 }
 
 /**

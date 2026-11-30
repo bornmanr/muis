@@ -122,11 +122,28 @@ function logDir() {
 
 const LOG_FILE = path.join(logDir(), "muis-server.log");
 
+/** Create the log directory once; appending to a missing directory fails. */
+const logReady = fs
+  .mkdir(path.dirname(LOG_FILE), { recursive: true })
+  .then(() => true)
+  .catch((error) => {
+    console.error(`muis-server: cannot create log directory: ${error.message}`);
+    return false;
+  });
+
 function log(level, message) {
   const line = `${new Date().toISOString()} ${level.toUpperCase()} ${message}`;
   if (level === "error" || level === "warn") console.error(line);
   else if (process.env.MUIS_LOG === "debug" || level === "info") console.log(line);
-  fs.appendFile(LOG_FILE, line + "\n").catch(() => {});
+  void logReady.then((ready) => {
+    if (!ready) return;
+    fs.appendFile(LOG_FILE, line + "\n").catch((error) => {
+      // Logging must never take the host down, but silence hides real problems.
+      if (process.env.MUIS_LOG === "debug") {
+        console.error(`muis-server: log write failed: ${error.message}`);
+      }
+    });
+  });
 }
 
 /* ------------------------------- helpers ------------------------------- */
@@ -154,6 +171,31 @@ function defaultShell() {
     if (existsSync(candidate)) return candidate;
   }
   return "/bin/sh";
+}
+
+/**
+ * Startup arguments that make PowerShell report its cwd with OSC 7.
+ *
+ * A Windows shell otherwise has no prompt integration, so `cd` never reaches
+ * the UI and a new tab inherits a stale folder. The wrapper keeps the user's
+ * own prompt function (profiles load before `-Command`) and only prepends the
+ * cwd report. Set MUIS_SHELL_INTEGRATION=0 to opt out.
+ */
+function shellIntegrationArgs(shell) {
+  if (!IS_WIN || process.env.MUIS_SHELL_INTEGRATION === "0") return [];
+  const name = path.basename(shell).toLowerCase().replace(/\.exe$/, "");
+  if (name !== "powershell" && name !== "pwsh") return [];
+  const script = [
+    "$global:__MuisPrompt = $function:prompt",
+    "function global:prompt {",
+    "  $p = (Get-Location).Path",
+    "  $u = $p -replace '\\\\','/'",
+    "  $url = if ($u.StartsWith('//')) { 'file:' + $u } else { 'file:///' + $u }",
+    "  [Console]::Write(([string][char]27) + ']7;' + $url + ([string][char]7))",
+    "  if ($global:__MuisPrompt) { & $global:__MuisPrompt } else { \"PS $p> \" }",
+    "}",
+  ].join("\n");
+  return ["-NoLogo", "-NoExit", "-Command", script];
 }
 
 /** Run a console tool; npm-installed `.cmd` shims need a shell on Windows. */
@@ -196,6 +238,14 @@ function byName(a, b) {
   return left < right ? -1 : left > right ? 1 : 0;
 }
 
+/**
+ * Serialize writes to one file, and make each one atomic. A browser close
+ * sends a final save while the debounced save may still be running; without
+ * ordering the older body could land last. The temp file makes a crash
+ * mid-write leave the previous valid layout in place.
+ */
+const writeChains = new Map();
+
 async function writeJsonFile(file, json) {
   let parsed;
   try {
@@ -203,8 +253,25 @@ async function writeJsonFile(file, json) {
   } catch (error) {
     throw new Error(`invalid json: ${error.message}`);
   }
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(file, JSON.stringify(parsed, null, 2), "utf8");
+  const body = JSON.stringify(parsed, null, 2);
+  const previous = writeChains.get(file) ?? Promise.resolve();
+  const next = previous.catch(() => {}).then(async () => {
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    const temp = `${file}.${process.pid}.tmp`;
+    await fs.writeFile(temp, body, "utf8");
+    await fs.rename(temp, file);
+  });
+  writeChains.set(file, next);
+  try {
+    await next;
+  } finally {
+    if (writeChains.get(file) === next) writeChains.delete(file);
+  }
+}
+
+/** Wait for any queued writes to the layout file (shutdown / flush). */
+async function flushWrites(file) {
+  await (writeChains.get(file) ?? Promise.resolve()).catch(() => {});
 }
 
 function base64(bytes) {
@@ -328,6 +395,34 @@ async function rolloutFiles(dir, out, depth = 0) {
 }
 
 /**
+ * Codex's own thread names. `session_index.jsonl` is append-only and a later
+ * line for the same id wins (that is how a rename shows up); `thread_name`
+ * is what the CLI displays instead of the first prompt.
+ */
+async function codexSessionTitles() {
+  const titles = new Map();
+  let text = "";
+  try {
+    text = await fs.readFile(path.join(codexHome(), "session_index.jsonl"), "utf8");
+  } catch {
+    return titles;
+  }
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    try {
+      const entry = JSON.parse(line);
+      const id = String(entry.id ?? entry.thread_id ?? entry.session_id ?? "");
+      if (!UUID_RE.test(id)) continue;
+      const title = typeof entry.thread_name === "string" ? entry.thread_name.trim() : "";
+      if (title) titles.set(id, title);
+    } catch {
+      /* one malformed line must not hide the rest of the index */
+    }
+  }
+  return titles;
+}
+
+/**
  * Codex sessions, newest first, for resuming a tab that never reported an
  * exact id. Only the first line of the newest rollouts is read.
  */
@@ -335,6 +430,7 @@ async function codexSessions() {
   const files = [];
   await rolloutFiles(path.join(codexHome(), "sessions"), files);
   files.sort((a, b) => b.modified - a.modified);
+  const titles = await codexSessionTitles();
   const sessions = [];
   for (const { file } of files.slice(0, 400)) {
     const line = await firstLine(file);
@@ -351,7 +447,7 @@ async function codexSessions() {
       /* truncated rollout: fall back to the name */
     }
     if (!UUID_RE.test(id)) id = rolloutId(file);
-    if (UUID_RE.test(id)) sessions.push({ id, title: "", directory });
+    if (UUID_RE.test(id)) sessions.push({ id, title: titles.get(id) ?? "", directory });
   }
   return sessions;
 }
@@ -471,9 +567,14 @@ pre code{background:none;padding:0}
 
 /* ----------------------------- ports ----------------------------- */
 
-/** Listening ports owned by processes whose cwd is inside `cwd`. */
+/**
+ * Listening ports owned by processes whose cwd is inside `cwd`, or null when
+ * this host cannot see another process's cwd. Windows has no /proc; returning
+ * [] would claim "no servers" and hide the feature instead of saying it is
+ * unavailable.
+ */
 function listeningUnder(cwd) {
-  if (process.platform !== "linux") return [];
+  if (process.platform !== "linux") return null;
   let base = cwd;
   try {
     base = realpathSync(cwd);
@@ -645,6 +746,61 @@ function searchHistory(dir, query, limit) {
   return hits;
 }
 
+/* ---------------------------- codex integration ---------------------------- */
+
+/** The argv Codex should run: this same script in its hidden helper mode. */
+function codexHelperCommand(flags) {
+  return [process.execPath, fileURLToPath(import.meta.url), ...flags];
+}
+
+/**
+ * Opt-in Codex wiring. Only the legacy `notify` entry is written, and only
+ * when the file has none: an existing hook (another notifier, a user script)
+ * is never replaced. Lifecycle hooks are returned as directions because
+ * their schema changes; the user can paste them next to `notify`.
+ *
+ * `notify` accepts a JSON array as TOML, so no TOML parser is needed.
+ */
+async function setupCodexHook() {
+  const file = path.join(codexHome(), "config.toml");
+  const existing = await readText(file);
+  const notify = codexHelperCommand(["--muis-notify", "--body", "done"]);
+  const hook = codexHelperCommand(["--muis-notify", "--hook"]);
+  const result = {
+    path: file,
+    notify,
+    hook,
+    hooks: {
+      SessionStart: hook,
+      UserPromptSubmit: hook,
+      Stop: hook,
+      SessionEnd: hook,
+    },
+    directions:
+      "Codex config: add notify = <notify> for turn completions, and the " +
+      "SessionStart/UserPromptSubmit/Stop/SessionEnd hook commands for exact " +
+      "thread binding. Existing hooks are left untouched; remove the line to undo.",
+  };
+  if (/^\s*notify\s*=/m.test(existing)) {
+    return { ...result, changed: false, reason: "notify is already configured" };
+  }
+  const line = `notify = ${JSON.stringify(notify)}`;
+  // A bare key after a `[table]` header belongs to that table. Insert at the
+  // root, before the first header, so the hook actually applies.
+  const firstTable = existing.search(/^\s*\[/m);
+  const body = !existing
+    ? `${line}\n`
+    : firstTable < 0
+      ? `${existing.replace(/\s*$/, "")}\n${line}\n`
+      : `${existing.slice(0, firstTable).replace(/\s*$/, "")}\n${line}\n\n${existing.slice(firstTable)}`;
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  await fs.writeFile(temp, body, "utf8");
+  await fs.rename(temp, file);
+  log("info", `codex notify hook written to ${file}`);
+  return { ...result, changed: true };
+}
+
 /* --------------------------------- rpc --------------------------------- */
 
 async function rpc(method, args, state) {
@@ -696,6 +852,28 @@ async function rpc(method, args, state) {
     case "sessions_save":
       if (!state.testmode) await writeJsonFile(path.join(stateDir(), "sessions.json"), args?.json ?? "{}");
       return null;
+    case "sessions_flush":
+      if (!state.testmode) await flushWrites(path.join(stateDir(), "sessions.json"));
+      return null;
+
+    case "codex_notify_command":
+      return codexHelperCommand(["--muis-notify", "--body", "done"]);
+    case "codex_hook_setup":
+      return setupCodexHook();
+    case "codex_hook_check": {
+      if (!state.socketName) return { ok: false, code: null, stderr: "the host socket is not ready" };
+      const result = await runTool(
+        process.execPath,
+        [fileURLToPath(import.meta.url), "--muis-notify", "--check", "--socket", state.socketName],
+        { shell: false, timeout: 5000 },
+      );
+      return {
+        ok: result.ok,
+        code: result.ok ? 0 : 1,
+        stdout: result.stdout.trim(),
+        stderr: result.stderr.trim(),
+      };
+    }
 
     case "git_branch": {
       const cwd = args?.cwd;
@@ -779,6 +957,10 @@ async function ensureShims(scriptPath) {
 function createPool(send, socketName, extraEnv = {}) {
   /** session id -> Map(pty id -> pty) */
   const sessions = new Map();
+  /** pty id -> recent output, so a second surface attaches with a screen. */
+  const recent = new Map();
+  const recentSize = new Map();
+  const RECENT_LIMIT = 256 * 1024;
 
   function session(sessionId) {
     let map = sessions.get(sessionId);
@@ -793,13 +975,35 @@ function createPool(send, socketName, extraEnv = {}) {
     send({ session_id: sessionId, frame });
   }
 
-  function spawnPty(sessionId, msg) {
+  function spawnPty(sessionId, msg, reply) {
     const map = session(sessionId);
-    if (map.has(msg.pty_id)) return; // idempotent
+    if (map.has(msg.pty_id)) {
+      // Another surface already owns this exact tab. Reuse it instead of
+      // starting a second agent; replay recent output to the new surface and
+      // ack so it marks the pty live.
+      const buffered = recent.get(msg.pty_id);
+      if (buffered?.length) {
+        reply?.({
+          type: "output",
+          pty_id: msg.pty_id,
+          data_b64: Buffer.concat(buffered).toString("base64"),
+        });
+      }
+      reply?.({ type: "spawned", pty_id: msg.pty_id });
+      return;
+    }
     const shell = msg.shell || defaultShell();
+    if (msg.cwd && !existsSync(msg.cwd)) {
+      // A restored tab can point at a folder that was renamed or deleted.
+      // Say so instead of spawning a shell somewhere unexpected.
+      const message = `spawn failed: working directory does not exist: ${msg.cwd}`;
+      log("warn", message);
+      emit(sessionId, { type: "error", pty_id: msg.pty_id, message });
+      return;
+    }
     let pty;
     try {
-      pty = nodePty.spawn(shell, [], {
+      pty = nodePty.spawn(shell, shellIntegrationArgs(shell), {
         name: "xterm-256color",
         cols: msg.cols || 80,
         rows: msg.rows || 24,
@@ -814,21 +1018,35 @@ function createPool(send, socketName, extraEnv = {}) {
         },
       });
     } catch (error) {
+      log("warn", `pty spawn failed (${msg.cwd ?? "default cwd"}, ${shell}): ${error.message}`);
       emit(sessionId, { type: "error", pty_id: msg.pty_id, message: `spawn failed: ${error.message}` });
       return;
     }
     map.set(msg.pty_id, pty);
     emit(sessionId, { type: "spawned", pty_id: msg.pty_id });
 
-    pty.onData((data) => emit(sessionId, { type: "output", pty_id: msg.pty_id, data_b64: base64(data) }));
+    pty.onData((data) => {
+      let chunks = recent.get(msg.pty_id);
+      if (!chunks) {
+        chunks = [];
+        recent.set(msg.pty_id, chunks);
+      }
+      chunks.push(Buffer.from(data));
+      let size = (recentSize.get(msg.pty_id) ?? 0) + data.length;
+      while (size > RECENT_LIMIT && chunks.length > 1) size -= chunks.shift().length;
+      recentSize.set(msg.pty_id, size);
+      emit(sessionId, { type: "output", pty_id: msg.pty_id, data_b64: base64(data) });
+    });
     pty.onExit(({ exitCode }) => {
       map.delete(msg.pty_id);
+      recent.delete(msg.pty_id);
+      recentSize.delete(msg.pty_id);
       emit(sessionId, { type: "exited", pty_id: msg.pty_id, code: exitCode ?? null });
     });
   }
 
   return {
-    frame(text) {
+    frame(text, reply) {
       let message;
       try {
         message = JSON.parse(text);
@@ -845,7 +1063,7 @@ function createPool(send, socketName, extraEnv = {}) {
           return;
         }
         const map = session(message.session_id);
-        if (line.type === "spawn") spawnPty(message.session_id, line);
+        if (line.type === "spawn") spawnPty(message.session_id, line, reply);
         else if (line.type === "write") {
           const pty = map.get(line.pty_id);
           if (!pty) return;
@@ -995,16 +1213,28 @@ async function sendToPipe(socketName, payload) {
 /** `--flag value` pairs plus bare flags, mirroring the Rust CLI parsers. */
 function parseFlags(argv) {
   const flags = {};
-  for (let i = 0; i < argv.length; i++) {
+  let i = 0;
+  const value = (name) => {
+    const next = argv[++i];
+    if (next === undefined) throw new Error(`${name} needs a value`);
+    return next;
+  };
+  for (; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === "--running") flags.running = true;
-    else if (arg === "--title") flags.title = argv[++i];
-    else if (arg === "--body") flags.body = argv[++i];
-    else if (arg === "--tab") flags.tab = argv[++i];
-    else if (arg === "--socket") flags.socket = argv[++i];
-    else if (arg === "--session") flags.session = argv[++i];
-    else if (arg === "--urgency") flags.urgency = Number(argv[++i]);
-    else if (arg === "--dir") flags.dir = argv[++i];
+    else if (arg === "--hook") flags.hook = true;
+    else if (arg === "--check") flags.check = true;
+    else if (arg === "--title") flags.title = value("--title");
+    else if (arg === "--body") flags.body = value("--body");
+    else if (arg === "--tab") flags.tab = value("--tab");
+    else if (arg === "--socket") flags.socket = value("--socket");
+    else if (arg === "--session") flags.session = value("--session");
+    else if (arg === "--dir") flags.dir = value("--dir");
+    else if (arg === "--agent") flags.agent = value("--agent");
+    else if (arg === "--model") flags.model = value("--model");
+    else if (arg === "--urgency") flags.urgency = Number(value("--urgency"));
+    else if (arg === "--todo-done") flags.todoDone = Number(value("--todo-done"));
+    else if (arg === "--todo-total") flags.todoTotal = Number(value("--todo-total"));
     else if (arg.startsWith("-")) throw new Error(`unknown argument: ${arg}`);
     // Bare positionals: agent uses `session <id>`, and Codex appends its own
     // event JSON when it calls the notify CLI, so extras are ignored.
@@ -1017,8 +1247,46 @@ function tabFrom(flags) {
   return flags.tab ?? process.env.MUIS_TAB_ID ?? undefined;
 }
 
-/** The exact codex thread in a `notify` payload, if there is one. */
-function codexTurn(raw) {
+/** Codex reports ids as bare UUIDs; opencode as ses_. */
+function validAgentSession(id) {
+  return typeof id === "string" &&
+    (/^ses_[A-Za-z0-9]+$/.test(id) || UUID_RE.test(id));
+}
+
+/** Read a hook payload from stdin. Bounded so a closed pipe cannot hang. */
+function readStdin(timeoutMs = 800) {
+  if (process.stdin.isTTY) return Promise.resolve("");
+  return new Promise((resolve) => {
+    let text = "";
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      process.stdin.pause();
+      resolve(text);
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    process.stdin.setEncoding("utf8");
+    process.stdin.on("data", (chunk) => {
+      text += chunk;
+      if (text.length > 64 * 1024) finish();
+    });
+    process.stdin.on("end", finish);
+    process.stdin.on("error", finish);
+    process.stdin.resume();
+  });
+}
+
+/**
+ * Map a Codex lifecycle payload to one muis report.
+ *
+ * Codex's `notify` hook passes `agent-turn-complete` with `thread-id` on
+ * argv; the newer lifecycle hooks (`SessionStart`, `UserPromptSubmit`,
+ * `Stop`, `SessionEnd`) pass JSON on stdin. Accept both shapes so a brand-new
+ * or resumed thread is bound before its first completed turn.
+ */
+function codexEvent(raw) {
   if (!raw) return null;
   let payload;
   try {
@@ -1026,41 +1294,91 @@ function codexTurn(raw) {
   } catch {
     return null;
   }
-  if (payload?.type !== "agent-turn-complete") return null;
-  const id = String(payload["thread-id"] ?? "");
-  if (!UUID_RE.test(id)) return null;
-  const directory = typeof payload.cwd === "string" ? payload.cwd : undefined;
-  return { agent: "codex", session: id, directory };
+  if (!payload || typeof payload !== "object") return null;
+  const type = String(
+    payload.type ?? payload.hook_event_name ?? payload.hookEventName ?? payload.event ?? "",
+  )
+    .toLowerCase()
+    .replace(/[^a-z]/g, "");
+  const id = String(
+    payload["thread-id"] ?? payload.thread_id ?? payload.threadId ??
+      payload.session_id ?? payload.sessionId ?? "",
+  );
+  const session = UUID_RE.test(id) ? id : "";
+  const directory = typeof payload.cwd === "string" ? payload.cwd
+    : typeof payload.working_directory === "string" ? payload.working_directory
+    : undefined;
+  const report = {
+    agent: "codex",
+    ...(session ? { session } : {}),
+    ...(directory ? { directory } : {}),
+  };
+  if (type === "agentturncomplete" || type === "turncomplete" || type === "stop" ||
+      type === "agentstop") {
+    return session ? { kind: "agent-session", state: "done", ...report } : null;
+  }
+  if (type.includes("sessionend")) return { kind: "agent-session", clear: true };
+  if (type.includes("sessionstart")) {
+    return session ? { kind: "agent-session", ...report } : null;
+  }
+  if (type.includes("userpromptsubmit") || type.includes("promptsubmit") ||
+      type.includes("turnstart")) {
+    return session ? { kind: "agent-activity", state: "running", ...report } : null;
+  }
+  return null;
 }
 
 /** `--muis-notify`: the toast/activity client the opencode plugin calls. */
 async function notifyMode(argv) {
   const flags = parseFlags(argv);
   const socketName = flags.socket || process.env.MUIS_SOCKET || DEFAULT_SOCKET();
-  const payload = flags.running
-    ? { kind: "agent-activity", state: "running", tab_id: tabFrom(flags), session: flags.session }
-    : {
-        ...(flags.title ? { title: flags.title } : {}),
-        body: flags.body ?? "",
-        ...(tabFrom(flags) ? { tab_id: tabFrom(flags) } : {}),
-        ...(flags.urgency !== undefined && !Number.isNaN(flags.urgency) ? { urgency: flags.urgency } : {}),
-        ...(flags.session ? { session: flags.session } : {}),
-      };
-  if (!flags.running && flags.body === undefined) {
-    console.error("muis-notify: --body is required");
-    return 2;
-  }
-  if (!(await sendToPipe(socketName, payload))) return 1;
-  // Codex appends its event JSON as the final argument. Use the same hook to
-  // latch the exact thread id, so the tab can resume that chat on restart.
-  const turn = codexTurn((flags.rest ?? []).find((arg) => arg.startsWith("{")));
-  if (turn) {
-    const tab = tabFrom(flags);
-    await sendToPipe(socketName, {
-      kind: "agent-session",
-      ...turn,
+  const tab = tabFrom(flags);
+  if (flags.check) {
+    // Delivery check: prove the hook can reach a running muis without
+    // touching any tab binding. The UI shows it as a normal notification.
+    const ok = await sendToPipe(socketName, {
+      kind: "notify",
+      title: "muis",
+      body: "Codex hook delivery works",
       ...(tab ? { tab_id: tab } : {}),
     });
+    if (!ok) console.error(`muis: could not reach the running instance (socket ${socketName})`);
+    return ok ? 0 : 1;
+  }
+  const jsonArg = (flags.rest ?? []).find((arg) => arg.startsWith("{"));
+  const raw = jsonArg ?? (flags.hook ? await readStdin() : "");
+  const event = codexEvent(raw);
+
+  const body = flags.body ?? (event?.state === "done" ? "Codex finished a turn" : "");
+  let sent = false;
+  if (flags.running) {
+    sent = await sendToPipe(socketName, {
+      kind: "agent-activity",
+      state: "running",
+      ...(tab ? { tab_id: tab } : {}),
+      ...(flags.session ? { session: flags.session } : {}),
+    });
+  } else if (body || flags.title) {
+    sent = await sendToPipe(socketName, {
+      kind: "notify",
+      ...(flags.title ? { title: flags.title } : {}),
+      body,
+      ...(tab ? { tab_id: tab } : {}),
+      ...(flags.urgency !== undefined && !Number.isNaN(flags.urgency) ? { urgency: flags.urgency } : {}),
+      ...(flags.session ? { session: flags.session } : {}),
+    });
+  }
+
+  if (event) {
+    const payload = {
+      ...event,
+      ...(tab ? { tab_id: tab } : {}),
+    };
+    sent = (await sendToPipe(socketName, payload)) || sent;
+  }
+  if (!sent) {
+    console.error(`muis: could not reach the running instance (socket ${socketName})`);
+    return 1;
   }
   return 0;
 }
@@ -1069,31 +1387,90 @@ async function notifyMode(argv) {
 async function agentMode(argv) {
   const flags = parseFlags(argv);
   const socketName = flags.socket || process.env.MUIS_SOCKET || DEFAULT_SOCKET();
-  let session;
-  const [command, id] = flags.rest ?? [];
+  const [command, first] = flags.rest ?? [];
+  const tab = tabFrom(flags);
+  const route = (payload) => sendToPipe(socketName, {
+    ...payload,
+    ...(tab ? { tab_id: tab } : {}),
+  });
+
+  let payload;
   if (command === "clear") {
-    if (id !== undefined) {
+    if (first !== undefined) {
       console.error("muis-agent: clear takes no session id");
       return 2;
     }
-    session = undefined;
+    payload = { kind: "agent-session" };
   } else if (command === "session") {
-    if (!/^ses_[A-Za-z0-9_-]*[A-Za-z0-9]$/.test(id ?? "")) {
-      console.error(`muis-agent: not a session id: ${id ?? ""}`);
+    if (!validAgentSession(first)) {
+      console.error(`muis-agent: not a session id: ${first ?? ""}`);
       return 2;
     }
-    session = id;
+    payload = {
+      kind: "agent-session",
+      session: first,
+      ...(flags.dir ? { directory: flags.dir } : {}),
+      ...(Number.isFinite(flags.todoDone) ? { todo_done: flags.todoDone } : {}),
+      ...(Number.isFinite(flags.todoTotal) ? { todo_total: flags.todoTotal } : {}),
+    };
+  } else if (command === "report") {
+    const state = String(first ?? "");
+    if (!["working", "blocked", "done", "idle"].includes(state)) {
+      console.error(`muis-agent: unknown state: ${state}`);
+      return 2;
+    }
+    if (flags.session && !validAgentSession(flags.session)) {
+      console.error(`muis-agent: not a session id: ${flags.session}`);
+      return 2;
+    }
+    payload = {
+      kind: "agent-state",
+      state,
+      ...(flags.agent ? { agent: flags.agent } : {}),
+      ...(flags.model ? { model: flags.model } : {}),
+      ...(flags.session ? { session: flags.session } : {}),
+    };
+  } else if (command === "open") {
+    if (!/^https?:\/\//.test(first ?? "")) {
+      console.error("muis-agent: open needs an http(s) URL");
+      return 2;
+    }
+    payload = {
+      kind: "open-url",
+      url: first,
+      ...(flags.session ? { session: flags.session } : {}),
+    };
+  } else if (command === "view") {
+    if (!first) {
+      console.error("muis-agent: view needs a path");
+      return 2;
+    }
+    let url;
+    try {
+      url = await viewFile(first);
+    } catch (error) {
+      console.error(`muis-agent: ${error.message}`);
+      return 2;
+    }
+    payload = {
+      kind: "open-url",
+      url,
+      ...(flags.session ? { session: flags.session } : {}),
+    };
   } else {
-    console.error("usage: muis-agent session <ses_ID> [--dir DIR] [--tab ID] [--socket NAME]");
+    console.error(
+      "usage: muis-agent session <ID> [--dir DIR] [--todo-done N] [--todo-total N]\n" +
+        "       muis-agent clear\n" +
+        "       muis-agent report <working|blocked|done|idle> [--agent NAME] [--model NAME] [--session ID]\n" +
+        "       muis-agent open <URL> | view <PATH>",
+    );
     return 2;
   }
-  const payload = {
-    kind: "agent-session",
-    ...(session ? { session } : {}),
-    ...(flags.dir ? { directory: flags.dir } : {}),
-    ...(tabFrom(flags) ? { tab_id: tabFrom(flags) } : {}),
-  };
-  return (await sendToPipe(socketName, payload)) ? 0 : 1;
+  if (!(await route(payload))) {
+    console.error(`muis-agent: could not reach muis (socket ${socketName})`);
+    return 1;
+  }
+  return 0;
 }
 
 /* -------------------------------- http --------------------------------- */
@@ -1162,10 +1539,10 @@ async function main() {
     return options.testmode ? `${base}-testmode` : base;
   })();
 
-  const state = { testmode: options.testmode };
+  const state = { testmode: options.testmode, socketName };
   const clients = new Set();
-  /** In-process pools that must be stopped on shutdown (no daemon). */
-  const pools = new Set();
+  /** The one in-process pool (no daemon); every surface attaches to it. */
+  let sharedPool = null;
 
   // In daemon mode every browser tab shares one worker pool, so closing a
   // tab only detaches. Without a daemon (Windows, or none running) the old
@@ -1195,6 +1572,18 @@ async function main() {
       }
     : {};
 
+  // Without a daemon, all browser surfaces share one pool: a second window
+  // reattaches to the same tab ids instead of starting duplicate agents. The
+  // ptys live until the host exits, not until one surface closes.
+  if (!daemon) {
+    sharedPool = createPool((frame) => {
+      const text = JSON.stringify(frame);
+      for (const client of clients) {
+        if (client.readyState === 1) client.send(text);
+      }
+    }, socketName, ptyEnv);
+  }
+
   // CLI notifications (`muis-notify`, `muis-agent`, the opencode plugin)
   // reach the host over one local socket and fan out to every open tab.
   const pipePath = IS_WIN
@@ -1210,7 +1599,12 @@ async function main() {
       try {
         const request = JSON.parse(line);
         const kind = request.kind;
-        const name = kind === "agent-session" ? "muis-agent-session" : kind === "agent-activity" ? "muis-agent-activity" : "muis-notify";
+        const name =
+          kind === "agent-session" ? "muis-agent-session"
+            : kind === "agent-activity" ? "muis-agent-activity"
+              : kind === "agent-state" ? "muis-agent-state"
+                : kind === "open-url" ? "muis-open-url"
+                  : "muis-notify";
         const frame = JSON.stringify({ event: name, payload: request });
         for (const client of clients) if (client.readyState === 1) client.send(frame);
       } catch {
@@ -1233,6 +1627,19 @@ async function main() {
     const origin = req.headers.origin;
     if (origin && !origin.endsWith(`:${server.address()?.port}`)) {
       send(res, 403, {}, "origin not allowed");
+      return;
+    }
+
+    // Unauthenticated on purpose: the launcher must tell "another muis" from
+    // an unrelated app before deciding to reuse a busy port. It exposes no
+    // token and no files.
+    if (url.pathname === "/identity") {
+      send(res, 200, { "content-type": "application/json" }, JSON.stringify({
+        app: "muis",
+        host: "node",
+        pid: process.pid,
+        port: server.address()?.port ?? null,
+      }));
       return;
     }
 
@@ -1328,10 +1735,6 @@ async function main() {
       ws.on("error", () => {});
       return;
     }
-    const pool = createPool((frame) => {
-      if (ws.readyState === 1) ws.send(JSON.stringify(frame));
-    }, socketName, ptyEnv);
-    pools.add(pool);
     ws.on("message", (data) => {
       if (readOnly) {
         let message;
@@ -1342,13 +1745,13 @@ async function main() {
         }
         if (message.op === "send" || message.op === "stop") return;
       }
-      pool.frame(String(data));
+      sharedPool?.frame(String(data), (frame) => {
+        if (ws.readyState === 1) ws.send(JSON.stringify(frame));
+      });
     });
     ws.on("close", () => {
       clients.delete(ws);
-      pools.delete(pool);
-      log("info", "browser tab gone; stopping its ptys");
-      pool.stopAll();
+      log("info", "browser surface detached; its ptys stay with the host");
     });
     ws.on("error", () => {});
   });
@@ -1371,12 +1774,14 @@ async function main() {
     openBrowser(url, { app: options.app });
   }
 
-  const shutdown = () => {
-    for (const pool of pools) pool.stopAll();
-    pools.clear();
+  const shutdown = async () => {
+    sharedPool?.stopAll();
+    sharedPool = null;
     for (const ws of clients) ws.terminate();
     daemon?.close();
     server.close();
+    // A close can arrive right after the final save; let it land.
+    await flushWrites(path.join(stateDir(), "sessions.json")).catch(() => {});
     process.exit(0);
   };
   process.on("SIGINT", shutdown);

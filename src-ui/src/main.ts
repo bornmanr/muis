@@ -35,13 +35,15 @@ import { DoneTracker, sidebarAttention, tabAttentionLabel, type Attention } from
 import { AgentStateTracker, agentLabel, isAgentState, stateChip, type AgentState } from "./agentState";
 import { shouldPark } from "./park";
 import { sessionPayload, tailLines, trimTrailingBlank } from "./controlops";
-import { opencodeCommand, tabTitleFor } from "./agentTab";
+import { enterSequence, opencodeCommand, tabTitleFor } from "./agentTab";
 import { NotifyRouter, notifyEventFromCli, notifyEventFromCommand, type CliNotify } from "./notify";
 import {
   agentCommandKind,
   agentKindOf,
+  codexFallbackTitle,
   codexResume,
   codexResumeLast,
+  codexTitleFor,
   dirsCompatible,
   isInjectedResume,
   tabForReport,
@@ -49,7 +51,8 @@ import {
   isOpencodeTitle,
   opencodeResume,
   opencodeTitleFromLabel,
-  resolveCodexSession,
+  planCodexRestore,
+  reservedSessionIds,
   resolveRestoreSession,
   restoreQueue,
   shouldClearAgentOnCommandEnd,
@@ -82,6 +85,7 @@ import {
   onServeEvent,
   pickDirectoryServe,
   rpc,
+  saveBeacon,
 } from "./serve";
 import "./style.css";
 
@@ -161,6 +165,7 @@ function focusTabById(tabId: string): void {
     ws.active = ti;
     renderAll();
     focusActiveTerminalOnSelect();
+    void onTabActivated(ws.tabs[ti]!);
     return;
   }
 }
@@ -253,6 +258,35 @@ const client = new WorkerClient(
   IN_TAURI ? new TauriTransport() : IS_SERVE ? new WsTransport() : new EchoTransport(),
 );
 
+// The host socket is the whole backend in browser mode: once it closes every
+// pty is gone. Stop accepting input and offer the only honest recovery.
+client.onDisconnected(() => {
+  transportGone = true;
+  for (const ws of store.workspaces) {
+    for (const tab of ws.tabs) {
+      if (views.has(tab.id)) {
+        showTabProblem(tab.id, "Disconnected from the muis host.", undefined, true);
+      } else {
+        ptyProblems.set(tab.id, "disconnected");
+      }
+    }
+  }
+  renderStatusbar();
+});
+
+// A dead worker only affects its own session; other sessions keep running.
+client.onWorkerDead((sessionId) => {
+  const ws = store.workspaces.find((w) => w.id === sessionId);
+  for (const tab of ws?.tabs ?? []) {
+    if (views.has(tab.id)) {
+      showTabProblem(tab.id, "The muis worker for this session ended.", () => retryTabPty(tab));
+    } else {
+      ptyProblems.set(tab.id, "worker ended");
+    }
+  }
+  renderStatusbar();
+});
+
 /** A `muis-agent-activity` report routed from the shell. */
 interface CliAgentActivity {
   kind?: string;
@@ -306,14 +340,21 @@ const agentLaunched = new Set<string>();
 const restoreCommands = new Map<string, string>();
 /** opencode's session list is per directory; fetch once per launch. */
 const opencodeSessionsCache = new Map<string, Promise<AgentSessionInfo[]>>();
-/** Codex lists rollouts globally; fetch once per launch too. */
-let codexSessionsCache: Promise<AgentSessionInfo[]> | null = null;
+/** Codex rollouts are global and change while muis runs. */
+let codexSessionsCache: { at: number; promise: Promise<AgentSessionInfo[] | null> } | null = null;
 /** Codex session ids already assigned to a restored tab. */
 const claimedCodexSessions = new Set<string>();
 /** Directories whose id-less codex tab already used `resume --last`. */
 const codexLastDirs = new Set<string>();
+/** Tabs whose restore needs a user choice (more than one matching chat). */
+const restoreChoices = new Map<string, AgentSessionInfo[]>();
+/** Tabs whose pty failed to spawn or lost its connection. */
+const ptyProblems = new Map<string, string>();
 let saveTimer: number | undefined;
 let lastSaved = "";
+/** One save at a time; the latest snapshot wins. */
+let saveInFlight: Promise<void> | null = null;
+let saveQueued: string | null = null;
 /** Tabs whose pty was parked: the tab stays, the process is gone. */
 const parkedTabs = new Set<string>();
 /** Last keystroke per tab, for the parking policy. */
@@ -330,16 +371,34 @@ function scheduleSave(): void {
   }, 400);
 }
 
+/**
+ * Persist the layout. `lastSaved` moves only after the host acknowledges, so
+ * a failed write is retried by the next debounce instead of being hidden.
+ * Saves are serialized and the newest snapshot wins; an older in-flight body
+ * can never overwrite a newer acknowledged one.
+ */
 async function saveNow(): Promise<void> {
   if (!BACKEND || testModeActive) return;
-  const json = store.toJSON();
-  if (json === lastSaved) return;
-  lastSaved = json;
-  try {
-    await shellCall("sessions_save", { json });
-  } catch {
-    /* best effort: a lost save must never break the terminal */
-  }
+  saveQueued = store.toJSON();
+  if (saveInFlight) return saveInFlight;
+  saveInFlight = (async () => {
+    while (saveQueued !== null) {
+      const json = saveQueued;
+      saveQueued = null;
+      if (json === lastSaved) continue;
+      try {
+        await shellCall("sessions_save", { json });
+        lastSaved = json;
+      } catch {
+        // Keep the latest body queued so the next debounce retries it.
+        saveQueued ??= json;
+        break;
+      }
+    }
+  })().finally(() => {
+    saveInFlight = null;
+  });
+  return saveInFlight;
 }
 
 // `muis-notify` clients reach the shell over a local socket; the shell
@@ -420,6 +479,8 @@ interface TabView {
   box: HTMLElement;
   /** Refits when the surface resizes (layout settling, window, sidebar). */
   ro?: ResizeObserver;
+  /** Banner shown while the pty is missing or the host is disconnected. */
+  problem?: HTMLElement;
 }
 
 const views = new Map<string, TabView>();
@@ -801,6 +862,86 @@ function beep(): void {
   }
 }
 
+/** True after the browser host socket closed; input is no longer accepted. */
+let transportGone = false;
+
+/**
+ * Show a problem above the terminal instead of leaving a blank surface.
+ * `retry` offers a respawn, `reload` offers a full reattach (the only honest
+ * recovery for a dead host socket).
+ */
+function showTabProblem(
+  tabId: string,
+  message: string,
+  retry?: () => void,
+  reload = false,
+): void {
+  ptyProblems.set(tabId, message);
+  const view = views.get(tabId);
+  if (!view) return;
+  view.problem?.remove();
+  const bar = document.createElement("div");
+  bar.className = "tab-problem";
+  const text = document.createElement("span");
+  text.className = "tab-problem-text";
+  text.textContent = message;
+  bar.append(text);
+  if (retry) {
+    const again = document.createElement("button");
+    again.type = "button";
+    again.className = "btn";
+    again.textContent = "Retry";
+    again.addEventListener("click", () => {
+      view.problem?.remove();
+      view.problem = undefined;
+      ptyProblems.delete(tabId);
+      activity.exited.delete(tabId);
+      again.disabled = true;
+      retry();
+    });
+    bar.append(again);
+  }
+  if (reload) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "btn primary";
+    button.textContent = "Reload";
+    button.addEventListener("click", () => window.location.reload());
+    bar.append(button);
+  }
+  if (retry) {
+    const folder = document.createElement("button");
+    folder.type = "button";
+    folder.className = "btn";
+    folder.textContent = "Change folder…";
+    folder.addEventListener("click", () => {
+      const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === tabId));
+      const tab = ws?.tabs.find((t) => t.id === tabId);
+      if (!ws || !tab) return;
+      const answer = window.prompt("Folder for this terminal", tab.cwd);
+      if (!answer?.trim()) return;
+      tab.cwd = answer.trim();
+      scheduleSave();
+      view.problem?.remove();
+      view.problem = undefined;
+      ptyProblems.delete(tabId);
+      activity.exited.delete(tabId);
+      spawnTabPty(ws.id, tab, view.term);
+    });
+    bar.append(folder);
+  }
+  view.problem = bar;
+  view.box.insertBefore(bar, view.box.querySelector(".tab-surface"));
+}
+
+/** Respawn one tab's pty after a visible failure. */
+function retryTabPty(tab: Tab): void {
+  const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === tab.id));
+  const view = views.get(tab.id);
+  if (!ws || !view) return;
+  spawnTabPty(ws.id, tab, view.term);
+}
+
 /** Spawn (or respawn) a tab's pty and pipe its output into the view. */
 function spawnTabPty(sessionId: string, tab: Tab, term: Terminal): void {
   if (!BACKEND) return;
@@ -854,16 +995,29 @@ function spawnTabPty(sessionId: string, tab: Tab, term: Terminal): void {
             // Deferred so the view's own exit callback finishes first.
             window.setTimeout(() => dropSessionIfLastTab(sessionId, tab.id), 0);
           },
+          (message) => {
+            // A missing cwd or shell arrives as an error frame, not an exit.
+            // Surface it and keep the tab retryable instead of a blank pane.
+            activity.exited.add(tab.id);
+            showTabProblem(tab.id, message, () => retryTabPty(tab));
+            renderTabs();
+            renderSessions();
+            reportDebugStage("pty-error", { tab: tab.id, message });
+          },
         );
         // The pty exists now. The fit that ran when the tab was created may
         // have raced the spawn and been dropped by the worker, leaving the
         // pty at the default size; size it to the real surface here too.
         const spawned = views.get(tab.id);
+        ptyProblems.delete(tab.id);
+        spawned?.problem?.remove();
+        if (spawned) spawned.problem = undefined;
         if (spawned && spawned.box.classList.contains("active")) {
           fitShown(sessionId, tab, spawned);
         }
       } catch (e) {
-        term.writeln(`\r\n[failed to spawn pty: ${String(e)}]`);
+        showTabProblem(tab.id, `Failed to start the shell: ${String(e)}`, () => retryTabPty(tab));
+        reportDebugStage("pty-spawn-failed", { tab: tab.id, error: String(e) });
       }
   })();
 }
@@ -1016,9 +1170,11 @@ function ensureView(sessionId: string, tab: Tab): TabView {
   if (BACKEND) {
     spawnTabPty(sessionId, tab, term);
     term.onData((data) => {
-      if (SPECTATE) return;
+      if (SPECTATE || transportGone || ptyProblems.has(tab.id)) return;
       trackInput(tab.id, data);
-      void client.write(sessionId, tab.id, enc.encode(data));
+      void client.write(sessionId, tab.id, enc.encode(data)).catch((error) => {
+        showTabProblem(tab.id, `Input was not delivered: ${String(error)}`, () => retryTabPty(tab));
+      });
     });
   } else {
     term.writeln("browser preview — local echo only; run in the Tauri window for real ptys.");
@@ -1806,6 +1962,31 @@ async function newWorktreeTab(): Promise<void> {
 }
 
 /**
+ * Type one command into a tab and submit it with the terminal Enter key.
+ *
+ * PowerShell/PSReadLine ignores a bare LF, so the sequence is CR for every
+ * shell. The command is tracked as non-user input, which keeps the restore
+ * path from clearing attention. Returns false when the write did not reach
+ * the transport so the caller can keep the action retryable.
+ */
+async function submitCommand(
+  sessionId: string,
+  tabId: string,
+  command: string,
+  fromUser = false,
+): Promise<boolean> {
+  if (!BACKEND || SPECTATE || !views.has(tabId)) return false;
+  trackInput(tabId, command, fromUser);
+  trackInput(tabId, enterSequence(), fromUser);
+  try {
+    await client.write(sessionId, tabId, enc.encode(`${command}${enterSequence()}`));
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
  * A tab that is already working on something: opencode starts with the task
  * as its first prompt, and the tab is named from the task.
  */
@@ -1817,10 +1998,25 @@ async function newAgentTab(task: string): Promise<string | undefined> {
   const tab = ws.tabs.find((t) => t.id === id);
   if (tab) tab.manual = true;
   renderAll();
-  // Wait for the shell prompt before typing; the command is quoted so the
-  // task can never become shell syntax.
+  // Wait for the shell prompt before typing; the command is quoted for the
+  // shell that will read it so the task can never become shell syntax.
   await waitForTabOutput(id, 3000);
-  await client.write(ws.id, id, enc.encode(`${opencodeCommand(task)}\n`)).catch(() => {});
+  if (!client.isPtyLive(id)) {
+    showTabProblem(id, "The shell did not start; retry to open this task.");
+    return id;
+  }
+  const shell = await defaultShell();
+  const command = opencodeCommand(task, shell);
+  const send = async (): Promise<boolean> => {
+    const ok = await submitCommand(ws.id, id, command);
+    if (!ok) {
+      showTabProblem(id, "Could not send the task to the shell.", () => {
+        void send();
+      });
+    }
+    return ok;
+  };
+  await send();
   return id;
 }
 
@@ -1848,15 +2044,31 @@ function toggleFreezeTitle(ws: Workspace, tab: Tab): void {
   renderTabs();
 }
 
-/** Tab label: the last command run, unless the user pinned a name. */
+/**
+ * Tab label precedence: manual name, conversation title, meaningful shell
+ * title, last command, then a short agent fallback. A Codex tab whose
+ * command is `codex resume …` shows "Codex" until its thread name arrives.
+ */
 function tabLabel(tab: Tab): string {
-  return tabLabelOf(tab.title, tab.manual, commandTracker.state(tab.id).lastCmd);
+  const cmd = commandTracker.state(tab.id).lastCmd;
+  const label = tabLabelOf(tab.title, tab.manual, cmd, tab.agentTitle);
+  const kind = agentKindOf(tab);
+  if (
+    !tab.manual &&
+    !tab.agentTitle &&
+    (kind === "codex" || kind === "claude") &&
+    agentCommandKind(cmd) === kind
+  ) {
+    return codexFallbackTitle(kind);
+  }
+  return label;
 }
 
 /** Per-cwd git/port metadata, fetched on hover and cached briefly. */
 interface TabMeta {
   branch: string;
-  ports: number[];
+  /** null: this host cannot inspect other processes' cwd (Windows). */
+  ports: number[] | null;
   at: number;
 }
 const tabMetaCache = new Map<string, TabMeta>();
@@ -1877,7 +2089,8 @@ function tabTooltip(
   const meta = tabMetaCache.get(tab.cwd);
   if (meta) {
     if (meta.branch) parts.push(`⎇ ${meta.branch}`);
-    if (meta.ports.length) parts.push(`ports ${meta.ports.join(", ")}`);
+    if (meta.ports === null) parts.push("listening ports unavailable on this host");
+    else if (meta.ports.length) parts.push(`ports ${meta.ports.join(", ")}`);
   }
   const turns = agentStates.turnsOf(tab.id);
   if (turns > 0) parts.push(`${turns} turn${turns === 1 ? "" : "s"}`);
@@ -1891,7 +2104,7 @@ function loadTabMeta(el: HTMLElement, tab: Tab): void {
   if (cached && Date.now() - cached.at < TAB_META_TTL_MS) return;
   void Promise.all([
     shellCall<string>("git_branch", { cwd: tab.cwd }).catch(() => ""),
-    shellCall<number[]>("list_ports", { cwd: tab.cwd }).catch(() => [] as number[]),
+    shellCall<number[] | null>("list_ports", { cwd: tab.cwd }).catch(() => null),
   ]).then(([branch, ports]) => {
     tabMetaCache.set(tab.cwd, { branch: branch || "", ports, at: Date.now() });
     if (!el.isConnected) return;
@@ -1967,6 +2180,7 @@ function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
     ws.active = ws.tabs.findIndex((t) => t.id === tab.id);
     renderAll();
     focusActiveTerminalOnSelect();
+    void onTabActivated(tab);
   });
   // Middle-click closes the tab, same path as the ✕ button. auxclick is
   // button-specific, so this leaves the select handler and the reorder
@@ -2915,10 +3129,12 @@ if (IN_TAURI) {
 if (IS_SERVE) {
   // Closing the browser tab closes the "window": flush the layout before the
   // server tears the ptys down. A page cannot await inside beforeunload, so
-  // this is the same best-effort path the 400 ms debounce uses.
-  window.addEventListener("beforeunload", () => {
-    void saveNow();
-  });
+  // use a beacon: it is the one request the browser delivers after unload.
+  const flush = (): void => {
+    saveBeacon(store.toJSON());
+  };
+  window.addEventListener("pagehide", flush);
+  window.addEventListener("beforeunload", flush);
 }
 
 window.addEventListener("resize", () => {
@@ -2981,6 +3197,7 @@ const onShortcut = (e: KeyboardEvent): void => {
       if (n > 0) {
         ws.active = (ws.active + action.delta + n) % n;
         renderAll();
+        void onTabActivated(ws.tabs[ws.active]!);
       }
       break;
     }
@@ -3355,6 +3572,51 @@ for (const [id, label] of SEGMENTS) {
   segBox.append(wrap);
 }
 
+/** Opt-in Codex wiring: writes `notify` only when the user has no hook yet. */
+const codexSetup = document.createElement("button");
+codexSetup.type = "button";
+codexSetup.className = "btn";
+codexSetup.textContent = "Set up Codex notify hook";
+codexSetup.addEventListener("click", async () => {
+  try {
+    const result = await shellCall<{
+      changed: boolean;
+      path: string;
+      reason?: string;
+      notify: string[];
+      hooks: Record<string, string[]>;
+    }>("codex_hook_setup");
+    window.alert(
+      result.changed
+        ? `Codex notify written to ${result.path}.\n\nFor exact thread binding from the first prompt, also add:\n\n` +
+            Object.entries(result.hooks)
+              .map(([name, argv]) => `${name} = ${JSON.stringify(argv)}`)
+              .join("\n")
+        : `Left ${result.path} unchanged: ${result.reason ?? "notify already set"}.\n\n` +
+            `Muis command: ${JSON.stringify(result.notify)}`,
+    );
+  } catch (e) {
+    window.alert(`Codex setup failed: ${String(e)}`);
+  }
+});
+
+const codexHookCheck = document.createElement("button");
+codexHookCheck.type = "button";
+codexHookCheck.className = "btn";
+codexHookCheck.textContent = "Test Codex hook delivery";
+codexHookCheck.addEventListener("click", async () => {
+  try {
+    const result = await shellCall<{ ok: boolean; stderr?: string }>("codex_hook_check");
+    window.alert(
+      result.ok
+        ? "Hook delivered. muis should have shown a notification."
+        : `Hook was not delivered: ${result.stderr || "muis is not reachable"}`,
+    );
+  } catch (e) {
+    window.alert(`Hook check failed: ${String(e)}`);
+  }
+});
+
 const settingsButtons = document.createElement("div");
 settingsButtons.className = "settings-buttons";
 const settingsSave = document.createElement("button");
@@ -3376,6 +3638,10 @@ settingsBody.append(
   ]),
   settingsSection("Terminal", [
     settingsRow("Scrollback lines", optScrollback),
+  ]),
+  settingsSection("Agents", [
+    settingsRow("Codex integration", codexSetup),
+    settingsRow("Delivery check", codexHookCheck),
   ]),
   settingsSection("Statusbar", [
     settingsBlock("Visible segments", segBox),
@@ -3558,10 +3824,12 @@ function openPalette(): void {
       add("next-tab", "Next tab", () => {
         ws.active = (ws.active + 1) % ws.tabs.length;
         renderAll();
+        void onTabActivated(ws.tabs[ws.active]!);
       });
       add("prev-tab", "Previous tab", () => {
         ws.active = (ws.active - 1 + ws.tabs.length) % ws.tabs.length;
         renderAll();
+        void onTabActivated(ws.tabs[ws.active]!);
       });
     }
     if (store.workspaces.length > 1) {
@@ -4003,7 +4271,7 @@ async function handleUiRequest(req: {
       case "ports": {
         const tab = tabByIdOrActive(req.args?.tab);
         if (!tab) throw new Error("no such tab");
-        const ports = await shellCall<number[]>("list_ports", { cwd: tab.cwd });
+        const ports = await shellCall<number[] | null>("list_ports", { cwd: tab.cwd });
         result = { tab: tab.id, cwd: tab.cwd, ports };
         break;
       }
@@ -4177,6 +4445,11 @@ function armIdleFallback(tabId: string): void {
 function trackInput(tabId: string, data: string, fromUser = true): void {
   if (fromUser) lastInputAt.set(tabId, Date.now());
   if (!commandTracker.onInput(tabId, data)) return;
+  // Windows shells have no OSC 133, so a submitted line is the only early
+  // signal that an agent started. Recognize interactive launches here too,
+  // including quoted paths and npm shims (`codex.cmd`, `npx codex`).
+  const startedAgent = agentCommandKind(commandTracker.state(tabId).lastCmd);
+  if (startedAgent) noteAgentCommand(tabId, startedAgent);
   renderCommandHead(tabId);
   armIdleFallback(tabId);
   // Submitting a line is the user picking the work back up. Shells without
@@ -4189,6 +4462,30 @@ function trackInput(tabId: string, data: string, fromUser = true): void {
     reportDebugStage("attention-cleared", { tab: tabId, reason: "input" });
   }
   renderTabs();
+}
+
+/**
+ * Record which agent now owns a tab after a submitted command line. A
+ * different agent replaces the old binding; the same agent keeps its exact
+ * session (this is the resume line muis types itself).
+ */
+function noteAgentCommand(tabId: string, kind: "opencode" | "codex" | "claude"): void {
+  const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === tabId));
+  const tab = ws?.tabs.find((t) => t.id === tabId);
+  if (!tab) return;
+  const keep = validSessionIdFor(kind, tab.agentSession);
+  if (tab.agentKind === kind && (keep || !tab.agentSession)) return;
+  tab.agentKind = kind;
+  if (!keep) {
+    delete tab.agentSession;
+    delete tab.agentSessionDir;
+    delete tab.agentTitle;
+  }
+  reportDebugStage("agent-command", { tab: tabId, agent: kind });
+  renderTabs();
+  renderSessions();
+  updateWindowTitle();
+  scheduleSave();
 }
 
 function finishCommand(tabId: string, exit: number | null): void {
@@ -4369,12 +4666,98 @@ function handleAgentSession(req: CliAgentSession): void {
       total: req.todo_total ?? known?.total ?? 0,
     });
   }
+  // A hook running inside the tab's own pty is authoritative about its cwd
+  // (PowerShell may have moved), while the shared opencode server plugin is
+  // not: its MUIS_TAB_ID can be stale, so its directory stays scoped.
+  const direct = req.agent === "codex" || req.agent === "claude";
   if (
-    applyAgentReport(store.workspaces, req.tab_id, req.session, req.directory, req.agent) !==
-    "ignored"
+    applyAgentReport(
+      store.workspaces,
+      req.tab_id,
+      req.session,
+      req.directory,
+      req.agent,
+      direct,
+    ) !== "ignored"
   ) {
+    restoreChoices.delete(req.tab_id);
     scheduleSave();
+    if (req.session && validSessionIdFor("codex", req.session)) {
+      void refreshCodexTitle(req.tab_id, req.session);
+    }
+    renderTabs();
+    updateWindowTitle();
   }
+}
+
+/** Pull the conversation title for one Codex thread and apply it to a tab. */
+async function refreshCodexTitle(tabId: string, id: string | null | undefined): Promise<void> {
+  if (!id) return;
+  const sessions = await codexSessions(true);
+  const title = codexTitleFor(sessions ?? [], id);
+  if (!title) return;
+  const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === tabId));
+  const tab = ws?.tabs.find((t) => t.id === tabId);
+  if (!tab || tab.agentSession !== id || tab.agentTitle === title) return;
+  tab.agentTitle = title;
+  renderTabs();
+  scheduleSave();
+}
+
+let lastCodexTitleRefresh = 0;
+
+/**
+ * A tab became visible: refresh its conversation name (renames happen in
+ * another agent window), or ask which chat to resume when restore found more
+ * than one match.
+ */
+async function onTabActivated(tab: Tab): Promise<void> {
+  const choices = restoreChoices.get(tab.id);
+  if (choices) {
+    chooseRestoreChat(tab, choices);
+    return;
+  }
+  if (agentKindOf(tab) === "codex" && tab.agentSession && Date.now() - lastCodexTitleRefresh > 15_000) {
+    lastCodexTitleRefresh = Date.now();
+    await refreshCodexTitle(tab.id, tab.agentSession);
+  }
+}
+
+/** Explicit picker for an ambiguous Codex restore; never substitute silently. */
+function chooseRestoreChat(tab: Tab, choices: AgentSessionInfo[]): void {
+  const list = choices
+    .map((s, i) => `${i + 1}. ${s.title || s.id.slice(0, 8)} — ${s.id.slice(0, 8)}`)
+    .join("\n");
+  const answer = window.prompt(
+    `Resume which Codex chat?\n\n${list}\n\nEnter 1-${choices.length} (Cancel leaves a shell)`,
+    "1",
+  );
+  if (answer === null) {
+    restoreChoices.delete(tab.id);
+    return;
+  }
+  const index = Number.parseInt(answer, 10);
+  const pick = choices[index - 1];
+  if (!pick) return;
+  restoreChoices.delete(tab.id);
+  const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === tab.id));
+  if (!ws) return;
+  tab.agentKind = "codex";
+  tab.agentSession = pick.id;
+  if (pick.directory) tab.agentSessionDir = pick.directory;
+  if (pick.title) tab.agentTitle = pick.title;
+  claimedCodexSessions.add(pick.id);
+  scheduleSave();
+  renderTabs();
+  void submitCommand(ws.id, tab.id, codexResume(pick.id)).then((ok) => {
+    if (ok) {
+      doneTabs.mark(tab.id, "seen");
+      renderSessions();
+      updateWindowTitle();
+    } else {
+      showTabProblem(tab.id, "Could not resume the chosen Codex chat.");
+    }
+  });
 }
 
 /**
@@ -4727,13 +5110,41 @@ function opencodeSessions(cwd: string): Promise<AgentSessionInfo[]> {
   return pending;
 }
 
-/** Codex rollouts, newest first, fetched at most once a launch. */
-function codexSessions(): Promise<AgentSessionInfo[]> {
-  if (!BACKEND) return Promise.resolve([]);
-  if (!codexSessionsCache) {
-    codexSessionsCache = shellCall<AgentSessionInfo[]>("codex_sessions").catch(() => []);
+/** How long a Codex listing is trusted before a tab activation refetches. */
+const CODEX_SESSIONS_TTL_MS = 30_000;
+
+/**
+ * Codex rollouts, newest first. `null` means the host could not list them;
+ * an empty list means Codex has nothing recorded. Empty/failed results are
+ * not cached, and a stale list is refreshed on demand, so a session created
+ * after the first discovery is still found.
+ */
+async function codexSessions(force = false): Promise<AgentSessionInfo[] | null> {
+  if (!BACKEND) return null;
+  const now = Date.now();
+  if (!force && codexSessionsCache && now - codexSessionsCache.at < CODEX_SESSIONS_TTL_MS) {
+    return codexSessionsCache.promise;
   }
-  return codexSessionsCache;
+  const promise = shellCall<AgentSessionInfo[]>("codex_sessions")
+    .then((list) => {
+      const clean = Array.isArray(list)
+        ? list.filter((s) => typeof s?.id === "string")
+        : [];
+      if (clean.length === 0) codexSessionsCache = null;
+      return clean;
+    })
+    .catch(() => {
+      codexSessionsCache = null;
+      return null;
+    });
+  codexSessionsCache = { at: now, promise };
+  return promise;
+}
+
+/** Write one restore explanation into the tab, where the user will see it. */
+function noticeRestore(tab: Tab, message: string): void {
+  views.get(tab.id)?.term.writeln(`\r\n[muis] ${message}`);
+  reportDebugStage("restore-notice", { tab: tab.id, message });
 }
 
 /** The resume line for a restored tab, or null when nothing can resume. */
@@ -4741,21 +5152,43 @@ async function restoreCommandFor(tab: Tab): Promise<string | null> {
   const kind = agentKindOf(tab);
   if (kind === "codex") {
     const sessions = await codexSessions();
-    const id = resolveCodexSession(tab, sessions, claimedCodexSessions);
-    if (id && validSessionIdFor("codex", id)) {
+    const plan = planCodexRestore(tab, sessions, restoreReserved);
+    if (plan.status === "exact" || plan.status === "inferred") {
+      const id = plan.id;
+      if (!validSessionIdFor("codex", id)) return null;
       claimedCodexSessions.add(id);
       tab.agentSession = id;
       tab.agentKind = "codex";
-      const known = sessions.find((s) => s.id === id);
+      const known = sessions?.find((s) => s.id === id);
       if (known?.directory) tab.agentSessionDir = known.directory;
+      if (known?.title) tab.agentTitle = known.title;
+      else if (sessions) void refreshCodexTitle(tab.id, id);
       scheduleSave();
       return codexResume(id);
     }
-    // No rollout matched. `--last` is still better than a bare shell when
-    // the host could not list sessions at all, but only one tab per
-    // directory may claim it or siblings would collide.
-    const listed = sessions.some((s) => dirsCompatible(s.directory, tab.cwd));
-    if (!listed && !codexLastDirs.has(tab.cwd)) {
+    if (plan.status === "deleted") {
+      noticeRestore(
+        tab,
+        `Codex chat ${plan.id.slice(0, 8)} is no longer on disk. Open Codex here and pick a chat, or rename this tab.`,
+      );
+      return null;
+    }
+    if (plan.status === "ambiguous") {
+      restoreChoices.set(tab.id, plan.candidates);
+      noticeRestore(
+        tab,
+        `${plan.candidates.length} Codex chats match this folder. Click the tab to choose one.`,
+      );
+      return null;
+    }
+    if (plan.status === "missing" && sessions && sessions.length > 0) {
+      noticeRestore(tab, "No saved Codex chat matches this folder; leaving a shell.");
+      return null;
+    }
+    // Discovery unavailable: `--last` is still useful, but only one tab per
+    // directory may claim it or siblings would resume the same chat. A live
+    // but empty listing means there is nothing to resume, so never guess.
+    if (sessions === null && !codexLastDirs.has(tab.cwd)) {
       codexLastDirs.add(tab.cwd);
       reportDebugStage("codex-resume-last", { cwd: tab.cwd });
       return codexResumeLast();
@@ -4788,12 +5221,30 @@ async function restoreAgentTab(entry: RestoreEntry): Promise<void> {
   const resume = await restoreCommandFor(tab);
   if (!resume) return;
 
-  // Wait for the shell prompt before typing into the pty.
+  // Wait for the shell prompt, then submit with the terminal Enter key.
   await waitForTabOutput(tab.id, 1500);
   await delay(150);
   if (!views.has(tab.id)) return;
+  // Only write into a pty the worker actually acknowledged: otherwise the
+  // line is lost and the tab would look resumed.
+  if (!client.isPtyLive(tab.id)) {
+    agentLaunched.delete(tab.id);
+    showTabProblem(tab.id, "The shell is not ready; retry the resume.", () => {
+      void restoreAgentTab(entry);
+    });
+    return;
+  }
   restoreCommands.set(tab.id, resume);
-  await client.write(ws.id, tab.id, enc.encode(`${resume}\n`)).catch(() => {});
+  const ok = await submitCommand(ws.id, tab.id, resume);
+  if (!ok) {
+    // Keep the launch retryable; do not pretend the tab resumed.
+    restoreCommands.delete(tab.id);
+    agentLaunched.delete(tab.id);
+    showTabProblem(tab.id, "Could not send the resume command.", () => {
+      void restoreAgentTab(entry);
+    });
+    return;
+  }
   // A resumed session is sitting at its prompt waiting for the user, exactly
   // like a tab that just finished a turn: mark it as seen so the restored
   // window still says where the work was left off.
@@ -4809,7 +5260,11 @@ const restorePump = new RestorePump({
   schedule: (fn, ms) => void window.setTimeout(fn, ms),
 });
 
+/** Ids saved on every tab: inference may not steal one before it is restored. */
+let restoreReserved: ReadonlySet<string> = new Set();
+
 function startRestoredAgents(): void {
+  restoreReserved = reservedSessionIds(store.workspaces);
   restorePump.push(restoreQueue(store.workspaces, store.current));
 }
 

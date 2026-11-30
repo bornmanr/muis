@@ -9,7 +9,6 @@
 
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import path from "node:path";
 
 /**
  * The Chromium-family executable that can host an app window, or null.
@@ -43,7 +42,9 @@ export function browserAppCommand(
     return null;
   }
 
-  const dirs = (env.PATH ?? "").split(path.delimiter).filter(Boolean);
+  // Accept both separators: a Windows test can carry synthetic POSIX dirs,
+  // and path.join would rewrite them with backslashes on that host.
+  const dirs = String(env.PATH ?? "").split(/[;:]/).filter(Boolean);
   for (const name of [
     "google-chrome",
     "google-chrome-stable",
@@ -53,7 +54,8 @@ export function browserAppCommand(
     "brave-browser",
   ]) {
     for (const dir of dirs) {
-      const full = path.join(dir, name);
+      const sep = dir.includes("\\") ? "\\" : "/";
+      const full = `${dir.replace(/[\\/]+$/, "")}${sep}${name}`;
       if (exists(full)) return full;
     }
   }

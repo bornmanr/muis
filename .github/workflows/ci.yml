@@ -137,6 +137,57 @@ jobs:
       - run: npm test
         working-directory: node-host
 
+  # Windows is a first-class target for the Node host and browser UI. Run the
+  # real ConPTY/named-pipe suite there (not just a Linux cross-check) and the
+  # frontend tests, whose fixtures must not depend on the runner's OS.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            node-host/package-lock.json
+            src-ui/package-lock.json
+      - run: npm ci
+        working-directory: node-host
+      - run: npm test
+        working-directory: node-host
+      - run: npm ci
+        working-directory: src-ui
+      - run: npm test
+        working-directory: src-ui
+      - name: Build the frontend bundle
+        run: npm run build
+        working-directory: src-ui
+      - name: Browser host smoke (identity + shutdown)
+        shell: pwsh
+        run: |
+          $log = Join-Path $env:TEMP "muis-smoke.log"
+          $p = Start-Process node -ArgumentList @(
+            "node-host/muis-server.mjs", "--no-open", "--port", "0",
+            "--root", "src-ui/dist"
+          ) -RedirectStandardOutput $log -PassThru
+          try {
+            $url = $null
+            for ($i = 0; $i -lt 100 -and -not $url; $i++) {
+              Start-Sleep -Milliseconds 100
+              if (Test-Path $log) {
+                $line = Select-String -Path $log -Pattern "muis serve: (http://127\.0\.0\.1:\d+)" |
+                  Select-Object -First 1
+                if ($line) { $url = $line.Matches[0].Groups[1].Value }
+              }
+            }
+            if (-not $url) { throw "host did not announce a URL" }
+            $port = ([uri]$url).Port
+            $identity = Invoke-RestMethod "http://127.0.0.1:$port/identity"
+            if ($identity.app -ne "muis") { throw "wrong identity: $identity" }
+          } finally {
+            Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+          }
+
   # Both browser hosts must answer one protocol. Run the same contract tests
   # against the Rust binary and the Node script so neither can drift silently.
   parity:

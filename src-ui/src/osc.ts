@@ -104,16 +104,8 @@ function parseOscBody(
   const ps = body.slice(0, semi);
   const pt = body.slice(semi + 1);
   if (ps === "7") {
-    // file://host/path — strip scheme+host, keep the path.
-    const m = /^file:\/\/[^/]*(\/.*)?$/.exec(pt);
-    if (!m) return null;
-    let path = m[1] ?? "/";
-    try {
-      path = decodeURIComponent(path);
-    } catch {
-      /* keep raw */
-    }
-    return { type: "cwd", path };
+    const path = fileUrlPath(pt);
+    return path ? { type: "cwd", path } : null;
   }
   if (ps === "0" || ps === "2") {
     return { type: "title", title: pt };
@@ -122,6 +114,12 @@ function parseOscBody(
     // OSC 9 ; message BEL. ConEmu overloads OSC 9 with numeric subcommands
     // (9;4 progress, 9;9 cwd); a leading all-digit field is not a message.
     const first = pt.split(";", 1)[0];
+    if (first === "9") {
+      // OSC 9 ; 9 ; C:\path — ConEmu's cwd report, used by clink.
+      const parts = pt.split(";");
+      const path = decodePath(parts.slice(2).join(";"));
+      return path ? { type: "cwd", path } : null;
+    }
     if (first === "4") {
       // OSC 9 ; 4 ; state ; percent — the same channel Windows Terminal,
       // WezTerm and kitty use, so tools already emit it.
@@ -186,6 +184,50 @@ function parseOscBody(
     }
   }
   return null;
+}
+
+/** Percent-decode a path without ever throwing on malformed input. */
+export function decodePath(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/** Whether this page is running on Windows (the only place UNC matters). */
+function runningOnWindows(): boolean {
+  try {
+    return typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Turn an OSC 7 `file://` URL into a usable path.
+ *
+ * Windows shells emit both `file:///C:/dir` and `file://C:/dir`; the leading
+ * slash before a drive letter must go, or spawning there fails. On Windows a
+ * host part (`file://server/share`) is a UNC path and keeps the host;
+ * `localhost` is the local machine, not a share. On POSIX the host is the
+ * reporting machine's name and is dropped, as terminals always did.
+ */
+export function fileUrlPath(raw: string, windows = runningOnWindows()): string | null {
+  const pt = raw.trim();
+  // `file://C:/dir` (drive in the authority position).
+  const drive = /^file:\/\/([A-Za-z]:)(\/.*)?$/.exec(pt);
+  if (drive) return decodePath(`${drive[1]}${drive[2] ?? "/"}`);
+  const m = /^file:\/\/([^/]*)(\/.*)?$/.exec(pt);
+  if (!m) return null;
+  const host = m[1] ?? "";
+  let path = decodePath(m[2] ?? "/");
+  if (/^\/[A-Za-z]:(\/|$)/.test(path)) path = path.slice(1);
+  if (windows && host && host.toLowerCase() !== "localhost") {
+    const share = path.replace(/\//g, "\\");
+    return `\\\\${host}${share}`;
+  }
+  return path;
 }
 
 /**

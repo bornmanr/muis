@@ -63,6 +63,38 @@ describe("WorkerClient", () => {
     expect(outs.length).toBe(0);
   });
 
+  it("surfaces a per-pty spawn error and stays retryable", async () => {
+    const t = fakeTransport();
+    const c = new WorkerClient(t);
+    const errors: string[] = [];
+    const noop = () => {};
+    await c.spawnTab("s1", "t1", "/bin/sh", "/missing", 80, 24, noop, noop, (m) => errors.push(m));
+    expect(c.isPtyLive("t1")).toBe(false);
+    t.cb("s1", { type: "spawned", pty_id: "t1" });
+    expect(c.isPtyLive("t1")).toBe(true);
+    t.cb("s1", { type: "error", pty_id: "t1", message: "spawn failed: no such cwd" });
+    expect(errors).toEqual(["spawn failed: no such cwd"]);
+    expect(c.isPtyLive("t1")).toBe(false);
+    // A failed pty may be spawned again after its error frame.
+    await c.spawnTab("s1", "t1", "/bin/sh", "/tmp", 80, 24, noop, noop);
+    expect(t.sent.filter((m) => m.type === "spawn").length).toBe(2);
+  });
+
+  it("drops pending and live ptys when the host disconnects", async () => {
+    const t = fakeTransport() as ReturnType<typeof fakeTransport> & { disconnect?: () => void };
+    t.onDisconnect = (cb) => { t.disconnect = cb; };
+    const c = new WorkerClient(t);
+    const gone: string[] = [];
+    c.onDisconnected(() => gone.push("gone"));
+    const noop = () => {};
+    await c.spawnTab("s1", "t1", "/bin/sh", "/tmp", 80, 24, noop, noop);
+    t.cb("s1", { type: "spawned", pty_id: "t1" });
+    expect(c.isPtyLive("t1")).toBe(true);
+    t.disconnect?.();
+    expect(gone).toEqual(["gone"]);
+    expect(c.isPtyLive("t1")).toBe(false);
+  });
+
   it("reports whole-worker death per session", async () => {    const t = fakeTransport();
     const c = new WorkerClient(t);
     const dead: string[] = [];

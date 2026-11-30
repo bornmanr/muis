@@ -11,6 +11,8 @@ export interface Transport {
   send(sessionId: string, msg: UiToWorker): Promise<void>;
   stop(sessionId: string): Promise<void>;
   onEvent(cb: (sessionId: string, frame: WorkerToUi) => void): void;
+  /** Optional: the socket to the host closed. */
+  onDisconnect?(cb: () => void): void;
 }
 
 /**
@@ -21,13 +23,23 @@ export class WorkerClient {
   private transport: Transport;
   private outputHandlers = new Map<string, (data: Uint8Array) => void>();
   private exitHandlers = new Map<string, (code: number | null) => void>();
-  private spawned = new Set<string>();
+  private errorHandlers = new Map<string, (message: string) => void>();
+  /** Spawn frames written but not yet acknowledged by the worker. */
+  private pending = new Set<string>();
+  /** Ptys the worker confirmed with a `spawned` frame. */
+  private live = new Set<string>();
   private deadSessions = new Set<string>();
   private deadHandlers = new Set<(sessionId: string) => void>();
+  private disconnectHandlers = new Set<() => void>();
 
   constructor(transport: Transport) {
     this.transport = transport;
     transport.onEvent((sessionId, frame) => this.route(sessionId, frame));
+    transport.onDisconnect?.(() => {
+      this.pending.clear();
+      this.live.clear();
+      for (const cb of this.disconnectHandlers) cb();
+    });
   }
 
   /** Spawn a tab's pty (idempotent per pty id). */
@@ -40,15 +52,22 @@ export class WorkerClient {
     rows: number,
     onOutput: (data: Uint8Array) => void,
     onExit: (code: number | null) => void,
+    onError?: (message: string) => void,
   ): Promise<void> {
     // Handlers first: the daemon may answer the spawn with replayed output,
     // and a frame that arrives before registration would be dropped.
     this.outputHandlers.set(ptyId, onOutput);
     this.exitHandlers.set(ptyId, onExit);
+    if (onError) this.errorHandlers.set(ptyId, onError);
     await this.transport.spawn(sessionId);
-    if (this.spawned.has(ptyId)) return;
-    this.spawned.add(ptyId);
-    await this.transport.send(sessionId, { type: "spawn", pty_id: ptyId, shell, cwd, cols, rows });
+    if (this.pending.has(ptyId) || this.live.has(ptyId)) return;
+    this.pending.add(ptyId);
+    try {
+      await this.transport.send(sessionId, { type: "spawn", pty_id: ptyId, shell, cwd, cols, rows });
+    } catch (error) {
+      this.pending.delete(ptyId);
+      throw error;
+    }
   }
 
   async write(sessionId: string, ptyId: string, data: Uint8Array): Promise<void> {
@@ -60,9 +79,11 @@ export class WorkerClient {
   }
 
   async kill(sessionId: string, ptyId: string): Promise<void> {
-    this.spawned.delete(ptyId);
+    this.pending.delete(ptyId);
+    this.live.delete(ptyId);
     this.outputHandlers.delete(ptyId);
     this.exitHandlers.delete(ptyId);
+    this.errorHandlers.delete(ptyId);
     await this.transport.send(sessionId, { type: "kill", pty_id: ptyId });
   }
 
@@ -74,8 +95,27 @@ export class WorkerClient {
     this.deadHandlers.add(cb);
   }
 
+  /** The transport (browser WebSocket) is gone: every pty is unreachable. */
+  onDisconnected(cb: () => void): void {
+    this.disconnectHandlers.add(cb);
+  }
+
+  /** True only after the worker acknowledged that this pty exists. */
+  isPtyLive(ptyId: string): boolean {
+    return this.live.has(ptyId);
+  }
+
+  isPtyPending(ptyId: string): boolean {
+    return this.pending.has(ptyId);
+  }
+
   private route(sessionId: string, frame: WorkerToUi): void {
     switch (frame.type) {
+      case "spawned": {
+        this.pending.delete(frame.pty_id);
+        this.live.add(frame.pty_id);
+        break;
+      }
       case "output": {
         const h = this.outputHandlers.get(frame.pty_id);
         if (!h) return;
@@ -88,7 +128,8 @@ export class WorkerClient {
       }
       case "exited": {
         const h = this.exitHandlers.get(frame.pty_id);
-        this.spawned.delete(frame.pty_id);
+        this.pending.delete(frame.pty_id);
+        this.live.delete(frame.pty_id);
         h?.(frame.code);
         break;
       }
@@ -98,7 +139,12 @@ export class WorkerClient {
         if (frame.pty_id === "" && frame.message === "worker process ended") {
           this.deadSessions.add(sessionId);
           for (const cb of this.deadHandlers) cb(sessionId);
+          break;
         }
+        // A per-pty failure (missing cwd, bad shell) must not look spawned.
+        this.pending.delete(frame.pty_id);
+        this.live.delete(frame.pty_id);
+        this.errorHandlers.get(frame.pty_id)?.(frame.message);
         break;
       }
       default:
