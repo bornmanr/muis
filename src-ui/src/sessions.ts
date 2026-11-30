@@ -158,9 +158,18 @@ export class SessionStore {  workspaces: Workspace[] = [];
   newTab(title: string, cwd: string): string | undefined {
     const ws = this.currentWorkspace();
     if (!ws) return undefined;
+    return this.newTabIn(ws, title, cwd);
+  }
+
+  /**
+   * Add a tab to a specific workspace. Snor opens tabs in sessions the user
+   * is not looking at, so this takes the workspace instead of assuming the
+   * current one and only moves the selection when asked.
+   */
+  newTabIn(ws: Workspace, title: string, cwd: string, focus = true): string {
     const id = this.mint("t");
     ws.tabs.push({ id, title, cwd, manual: false });
-    ws.active = ws.tabs.length - 1;
+    if (focus) ws.active = ws.tabs.length - 1;
     return id;
   }
 

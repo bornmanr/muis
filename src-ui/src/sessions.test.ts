@@ -374,3 +374,20 @@ describe("SessionStore persistence", () => {
     expect(back.workspaces[0].url).toBeUndefined();
   });
 });
+
+describe("SessionStore.newTabIn", () => {
+  it("adds a tab to a session without selecting it", () => {
+    const s = store();
+    s.addWorkspace("other", "/home/user/other");
+    expect(s.current).toBe(0);
+    const target = s.workspaces[1];
+    const id = s.newTabIn(target, "snor", "/home/user/other/repo", false);
+    expect(target.tabs.map((t) => t.id)).toContain(id);
+    expect(target.active).toBe(0);
+    expect(s.current).toBe(0);
+
+    const focused = s.newTabIn(target, "snor 2", "/home/user/other/repo");
+    expect(target.active).toBe(target.tabs.length - 1);
+    expect(target.tabs[target.active].id).toBe(focused);
+  });
+});

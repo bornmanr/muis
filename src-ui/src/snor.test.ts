@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import {
   SNOR_MAX_ATTACHED_CHARS,
   SNOR_MAX_CONTEXT_CHARS,
+  SNOR_MAX_ACTION_TEXT,
   SNOR_MAX_SAVED_TURNS,
   buildSessionsCard,
+  describeSnorStep,
+  parseSnorPlan,
   buildSnorContext,
   estimateSnorTokens,
   formatBytes,
@@ -275,24 +278,24 @@ describe("snor sessions card", () => {
           dir: "/home/x/Projects/muis",
           active: true,
           tabs: [
-            { title: "Terminal 2", cwd: "/home/x/Projects/muis", state: "working", active: true },
-            { title: "fish", cwd: "/home/x" },
+            { id: "t2", title: "Terminal 2", cwd: "/home/x/Projects/muis", state: "working", active: true },
+            { id: "t3", title: "fish", cwd: "/home/x" },
           ],
         },
         {
           name: "veldmuis",
           dir: "/home/x/Projects/veldmuis",
-          tabs: [{ title: "agent", cwd: "/home/x/Projects/veldmuis", state: "blocked" }],
+          tabs: [{ id: "t5", title: "agent", cwd: "/home/x/Projects/veldmuis", state: "blocked" }],
         },
       ],
     });
     expect(card.chips).toEqual(["2 sessions", "3 tabs"]);
     expect(card.text).toContain("muis sessions (2), 3 tabs total:");
     expect(card.text).toContain("- muis (2 tabs, current) — /home/x/Projects/muis");
-    expect(card.text).toContain("  * Terminal 2 — /home/x/Projects/muis — working");
-    expect(card.text).toContain("  - fish — /home/x");
+    expect(card.text).toContain("  * t2 Terminal 2 — /home/x/Projects/muis — working");
+    expect(card.text).toContain("  - t3 fish — /home/x");
     expect(card.text).toContain("- veldmuis (1 tab) — /home/x/Projects/veldmuis");
-    expect(card.text).toContain("  - agent — /home/x/Projects/veldmuis — blocked");
+    expect(card.text).toContain("  - t5 agent — /home/x/Projects/veldmuis — blocked");
   });
 
   it("says so when there is nothing to summarise", () => {
@@ -313,5 +316,77 @@ describe("snor sessions card", () => {
     });
     expect(card.text).toContain("… 8 more sessions");
     expect(card.text.split("… 5 more tabs").length - 1).toBe(2);
+  });
+});
+
+describe("snor actions", () => {
+  it("pulls one action out of the reply and keeps the rest", () => {
+    const parsed = parseSnorPlan(
+      'Tab t3 is blocked. I would resend the prompt.\n\n```json\n{"do":"send","tab":"t3","text":"continue"}\n```',
+    );
+    expect(parsed.steps).toEqual([{ do: "send", tab: "t3", text: "continue" }]);
+    expect(parsed.error).toBeUndefined();
+    expect(parsed.text).toBe("Tab t3 is blocked. I would resend the prompt.");
+  });
+
+  it("leaves ordinary code fences and plain JSON alone", () => {
+    const reply = 'Run this:\n\n```sh\ncargo test\n```\n\n{"do":"send"}';
+    expect(parseSnorPlan(reply)).toEqual({ text: reply, steps: [] });
+    const unrelated = '```json\n{"name":"x"}\n```';
+    expect(parseSnorPlan(unrelated)).toEqual({ text: unrelated, steps: [] });
+  });
+
+  it("reports a block it cannot trust instead of running it", () => {
+    const unknown = parseSnorPlan('```json\n{"do":"rm","tab":"t3"}\n```');
+    expect(unknown.steps).toEqual([]);
+    expect(unknown.error).toMatch(/unknown action/);
+    expect(unknown.text).toBe("");
+
+    const long = parseSnorPlan(
+      '```json\n' + JSON.stringify({ do: "send", tab: "t3", text: "x".repeat(SNOR_MAX_ACTION_TEXT + 1) }) + '\n```',
+    );
+    expect(long.steps).toEqual([]);
+    expect(long.error).toMatch(/longer than/);
+  });
+
+  it("validates each verb", () => {
+    expect(parseSnorPlan('```json\n{"do":"tab","session":"muis","cwd":"/repo"}\n```').steps).toEqual([
+      { do: "tab", session: "muis", cwd: "/repo" },
+    ]);
+    expect(parseSnorPlan('```json\n{"do":"focus","tab":"t3"}\n```').steps).toEqual([
+      { do: "focus", tab: "t3" },
+    ]);
+    expect(parseSnorPlan('```json\n{"do":"send","tab":" ","text":"x"}\n```').error).toMatch(/tab is required/);
+    expect(parseSnorPlan('```json\n{"do":"tab"}\n```').error).toMatch(/session is required/);
+  });
+
+  it("accepts a plan of steps and enforces the budget", () => {
+    const plan = parseSnorPlan(
+      'Asking, waiting, then reading.\n```json\n{"steps":[' +
+        '{"do":"send","tab":"t3","text":"status?"},' +
+        '{"do":"wait","tab":"t3","timeout":30},' +
+        '{"do":"read","tab":"t3","lines":40}]}\n```',
+    );
+    expect(plan.error).toBeUndefined();
+    expect(plan.steps).toHaveLength(3);
+    expect(plan.steps[1]).toEqual({ do: "wait", tab: "t3", timeout: 30 });
+    expect(plan.steps[2]).toEqual({ do: "read", tab: "t3", lines: 40 });
+    expect(plan.text).toBe("Asking, waiting, then reading.");
+
+    const tooMany = parseSnorPlan(
+      '```json\n{"steps":[' + Array(7).fill('{"do":"focus","tab":"t3"}').join(",") + ']}\n```',
+    );
+    expect(tooMany.steps).toEqual([]);
+    expect(tooMany.error).toMatch(/limit is 6/);
+  });
+
+  it("describes a step for the approval card", () => {
+    expect(describeSnorStep({ do: "send", tab: "t3", text: "x" })).toBe("send a line to tab t3");
+    expect(describeSnorStep({ do: "read", tab: "t3", lines: 40 })).toBe("read the last 40 lines of tab t3");
+    expect(describeSnorStep({ do: "wait", tab: "t3", timeout: 30 })).toBe("wait up to 30s for tab t3");
+    expect(describeSnorStep({ do: "tab", session: "muis", cwd: "/repo" })).toBe(
+      "open a tab in session muis at /repo",
+    );
+    expect(describeSnorStep({ do: "focus", tab: "t2" })).toBe("focus tab t2");
   });
 });
