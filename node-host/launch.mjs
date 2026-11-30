@@ -24,7 +24,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { openBrowser } from "./open.mjs";
-import { openNativeWindow } from "./native.mjs";
+import { openNativeWindow, waitForNativePage } from "./native.mjs";
 
 const IS_WIN = process.platform === "win32";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -224,7 +224,7 @@ function serverUrl(child) {
 }
 
 async function openNative(url, child) {
-  const win = await openNativeWindow(url, {
+  let win = await openNativeWindow(url, {
     onClose: () => {
       child?.kill();
     },
@@ -232,6 +232,18 @@ async function openNative(url, child) {
       console.warn(`muis: native window unavailable (${error.message})`);
     },
   });
+  // The addon creates the webview on a later tick, so a WebView2 failure is
+  // never thrown above. Treat a window that never starts loading as broken
+  // and use the browser fallback instead of leaving a dead native window.
+  if (win && !(await waitForNativePage(win))) {
+    console.warn("muis: native window did not load");
+    try {
+      win.close();
+    } catch {
+      // The window is already unusable; the fallback matters more.
+    }
+    win = null;
+  }
   if (!win) {
     console.warn("muis: opening a Chromium/Edge app window instead");
     openBrowser(url, { app: true });
@@ -270,11 +282,17 @@ async function main() {
     const url = `http://127.0.0.1:${port}/`;
     console.log(`muis is already running: ${url}`);
     if (!noOpen) {
-      if (wantsNative(options)) {
+      if (options.native) {
         const win = await openNative(url);
-        if (win) win.onClose(() => process.exit(0));
+        // A broken native attempt leaves the addon's event pump running.
+        // Once the fallback window is open, this process has nothing to do.
+        if (!win) process.exit(0);
+        win.onClose(() => process.exit(0));
       } else {
-        openBrowser(url, { app: options.app });
+        // The running instance already owns the WebView2 profile, so a second
+        // native window can fail with "Access is denied". An app window gives
+        // it a second surface without creating another webview.
+        openBrowser(url, { app: options.app || wantsNative(options) });
       }
     }
     return;

@@ -11,7 +11,8 @@
  * back to the Chromium/Edge app window.
  */
 
-import { existsSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -44,12 +45,58 @@ export function nativeWindowOptions() {
 }
 
 /**
+ * Where WebView2 should keep its profile.
+ *
+ * WebView2 defaults to `<exe>.WebView2` next to the executable. For the npm
+ * package that executable is `node.exe`, which on a machine-wide Node install
+ * lives under `Program Files` and is not writable, so creating the webview
+ * fails with HRESULT 0x80070005 ("Access is denied"). Point it at the same
+ * per-user state area the host already uses instead.
+ */
+export function webviewDataFolder({
+  platform = process.platform,
+  env = process.env,
+  home = os.homedir(),
+  portable = false,
+} = {}) {
+  if (platform !== "win32") return null;
+  const join = path.win32.join;
+  if (env.MUIS_HOME) return join(env.MUIS_HOME, "state", "webview2");
+  if (portable) return join(HERE, "data", "state", "webview2");
+  if (env.LOCALAPPDATA) return join(env.LOCALAPPDATA, "muis", "webview2");
+  return join(home, ".local", "share", "muis", "webview2");
+}
+
+/**
  * Create a native window showing `url`. Returns the window, or null when the
  * optional addon cannot be used. `load` is injectable so the fallback rules
  * are testable without a display server.
  */
-export async function openNativeWindow(url, { load = defaultLoad, onClose, onError } = {}) {
+export async function openNativeWindow(
+  url,
+  {
+    load = defaultLoad,
+    onClose,
+    onError,
+    env = process.env,
+    platform = process.platform,
+    home = os.homedir(),
+    mkdir = mkdirSync,
+    portable = existsSync(path.join(HERE, "muis.portable")),
+  } = {},
+) {
   let native;
+  const dataFolder = webviewDataFolder({ platform, env, home, portable });
+  if (dataFolder) {
+    try {
+      mkdir(dataFolder, { recursive: true });
+      env.WEBVIEW2_USER_DATA_FOLDER = dataFolder;
+    } catch (error) {
+      onError?.(error);
+      return null;
+    }
+  }
+
   try {
     native = await load();
   } catch (error) {
@@ -71,4 +118,31 @@ export async function openNativeWindow(url, { load = defaultLoad, onClose, onErr
     onError?.(error);
     return null;
   }
+}
+
+/**
+ * Wait until the webview reports that it started loading a page.
+ *
+ * Window creation is queued and runs on the addon's next event-loop tick, so
+ * a WebView2 failure (for example an unwritable user data folder) is not
+ * thrown by the constructor. Without this check the launcher would treat the
+ * broken window as success and never reach the browser fallback.
+ */
+export function waitForNativePage(win, { timeout = 10_000 } = {}) {
+  if (typeof win?.onPageLoad !== "function") return Promise.resolve(true);
+  return new Promise((resolve) => {
+    let timer;
+    const finish = (loaded) => {
+      if (timer !== undefined) clearTimeout(timer);
+      resolve(loaded);
+    };
+    timer = setTimeout(() => finish(false), timeout);
+    try {
+      win.onPageLoad((event) => {
+        if (event === "started" || event === "finished") finish(true);
+      });
+    } catch {
+      finish(false);
+    }
+  });
 }
