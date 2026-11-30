@@ -13,10 +13,12 @@ import {
   opencodeTitleFromLabel,
   pickCodexSession,
   pickSessionByTitle,
+  planCodexRestore,
   projectIdForTab,
   resolveCodexSession,
   resolveRestoreSession,
   restoreQueue,
+  sameDir,
   shouldClearAgentOnCommandEnd,
   validSessionId,
   validSessionIdFor,
@@ -291,10 +293,57 @@ describe("codex sessions", () => {
     expect(agentCommandKind("codex")).toBe("codex");
     expect(agentCommandKind("codex resume 01a1")).toBe("codex");
     expect(agentCommandKind("C:\\Users\\me\\AppData\\Roaming\\npm\\codex.cmd")).toBe("codex");
+    expect(agentCommandKind('"C:\\Program Files\\nodejs\\codex.cmd" resume 01a1')).toBe("codex");
     expect(agentCommandKind("claude --continue")).toBe("claude");
     expect(agentCommandKind("opencode --session ses_x")).toBe("opencode");
     expect(agentCommandKind("cat codex.log")).toBeNull();
     expect(shouldClearAgentOnCommandEnd(true, "codex resume 01a1")).toBe(true);
+  });
+
+  it("recognizes package runners and nested shells", () => {
+    expect(agentCommandKind("npx --yes @openai/codex resume 01a1")).toBe("codex");
+    expect(agentCommandKind("npm exec -- codex")).toBe("codex");
+    expect(agentCommandKind("pnpm dlx claude")).toBe("claude");
+    expect(agentCommandKind('cmd.exe /c "codex resume 01a1"')).toBe("codex");
+    expect(agentCommandKind('powershell -Command "opencode --session ses_x"')).toBe("opencode");
+    expect(agentCommandKind("npm run test")).toBeNull();
+  });
+
+  it("plans a restore without letting one tab steal another's saved chat", () => {
+    const saved = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
+    const unclaimed = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fb";
+    const list = [
+      session({ id: saved, title: "Saved", directory: "/home/user/project" }),
+      session({ id: unclaimed, title: "Newer", directory: "/home/user/project" }),
+    ];
+    // The saved id wins even though a newer chat exists.
+    expect(planCodexRestore(tab({ agentKind: "codex", agentSession: saved }), list, new Set([saved])))
+      .toEqual({ status: "exact", id: saved });
+    // Id-less tab: one reserved chat leaves exactly one candidate.
+    expect(planCodexRestore(tab({ agentKind: "codex" }), list, new Set([saved])))
+      .toEqual({ status: "inferred", id: unclaimed });
+    // Two unclaimed chats for one folder is ambiguous, not "pick the newest".
+    expect(planCodexRestore(tab({ agentKind: "codex" }), list))
+      .toMatchObject({ status: "ambiguous" });
+  });
+
+  it("distinguishes deleted chats and an unavailable listing", () => {
+    const saved = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
+    expect(planCodexRestore(tab({ agentKind: "codex", agentSession: saved }), []))
+      .toEqual({ status: "deleted", id: saved });
+    expect(planCodexRestore(tab({ agentKind: "codex", agentSession: saved }), null))
+      .toEqual({ status: "exact", id: saved });
+    expect(planCodexRestore(tab({ agentKind: "codex" }), null))
+      .toEqual({ status: "unavailable" });
+  });
+
+  it("accepts a direct hook report after the shell moved directories", () => {
+    expect(latchPatch(tab(), "ses_abc123", "/elsewhere", "opencode")).toBeNull();
+    expect(latchPatch(tab(), "ses_abc123", "/elsewhere", "opencode", true)).toEqual({
+      agentKind: "opencode",
+      agentSession: "ses_abc123",
+      agentSessionDir: "/elsewhere",
+    });
   });
 
   it("infers the kind from an old stored id", () => {
@@ -306,7 +355,11 @@ describe("codex sessions", () => {
   it("compares Windows paths case-insensitively and slash-agnostically", () => {
     expect(dirsCompatible("C:\\Users\\Me\\Project", "c:/users/me/project/")).toBe(true);
     expect(dirsCompatible("C:\\Users\\Me\\Project\\sub", "c:/users/me/project")).toBe(true);
+    expect(dirsCompatible("\\\\server\\share\\a", "//SERVER/share/a")).toBe(true);
     expect(dirsCompatible("/home/Me", "/home/me")).toBe(false);
+    expect(normalizeDir("c:\\Users\\Me")).toBe("C:/Users/Me");
+    expect(sameDir("C:\\Users\\Me", "c:/users/me/")).toBe(true);
+    expect(sameDir("/a/b", "/a/b/c")).toBe(false);
   });
 });
 

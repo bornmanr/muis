@@ -118,20 +118,37 @@ import { isDefaultTitle } from "./sessions";
 /**
  * A shell-reported title is worth showing when it carries information the
  * last command does not — an app like opencode naming its session. The
- * auto placeholder and fish's abbreviated cwd (a path) are not useful on a
- * tab, so both are ignored.
+ * auto placeholder and a path (fish's abbreviated cwd, a Windows shell
+ * executable such as `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`)
+ * are not useful on a tab, so both are ignored.
  */
 export function isMeaningfulShellTitle(title: string): boolean {
-  return (
-    title.length > 0 &&
-    !isDefaultTitle(title) &&
-    !title.startsWith("~") &&
-    !title.startsWith("/")
-  );
+  if (!title || isDefaultTitle(title)) return false;
+  if (title.startsWith("~") || title.startsWith("/")) return false;
+  // Drive-absolute, drive-root and UNC paths.
+  if (/^[A-Za-z]:[\\/]/.test(title) || /^[A-Za-z]:$/.test(title)) return false;
+  if (/^\\\\[^\\]+\\/.test(title) || title.startsWith("\\\\")) return false;
+  // PowerShell commonly leaves the executable path as the title.
+  if (/^["']?[A-Za-z]:[\\/].*\.(exe|cmd|bat|ps1)["']?$/i.test(title)) return false;
+  if (/^["']?[^"']*\.(exe|cmd|bat|ps1)["']?$/i.test(title)) return false;
+  return true;
 }
 
-export function tabLabel(title: string, manual: boolean | undefined, lastCmd: string | null): string {
+/**
+ * Label precedence: a manual name, then the agent conversation title, then a
+ * meaningful shell title, then the last command, then the stored title.
+ * Keeping the conversation name ahead of `lastCmd` is what lets a Codex tab
+ * show its chat name instead of the `codex` command that launched it.
+ */
+export function tabLabel(
+  title: string,
+  manual: boolean | undefined,
+  lastCmd: string | null,
+  agentTitle?: string | null,
+): string {
   if (manual) return title;
+  const conversation = agentTitle?.trim();
+  if (conversation) return conversation;
   if (isMeaningfulShellTitle(title)) return title;
   return lastCmd ?? title;
 }

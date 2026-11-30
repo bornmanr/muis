@@ -1,5 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { opencodeCommand, shellQuote, tabTitleFor } from "./agentTab";
+import {
+  enterSequence,
+  opencodeCommand,
+  powershellQuote,
+  cmdQuote,
+  shellFamily,
+  shellQuote,
+  tabTitleFor,
+} from "./agentTab";
 
 describe("shellQuote", () => {
   it("wraps plain text", () => {
@@ -24,6 +32,20 @@ describe("opencodeCommand", () => {
 
   it("survives quotes and substitutions", () => {
     expect(opencodeCommand("don't `rm` it")).toBe("opencode --prompt 'don'\\''t `rm` it'");
+  });
+
+  it("quotes for the shell that will receive the line", () => {
+    expect(shellFamily("C:\\Windows\\System32\\cmd.exe")).toBe("cmd");
+    expect(shellFamily("C:\\Program Files\\PowerShell\\7\\pwsh.exe")).toBe("powershell");
+    expect(shellFamily("/usr/bin/fish")).toBe("posix");
+    expect(opencodeCommand("it's", "cmd.exe")).toBe(`opencode --prompt "it's"`);
+    expect(opencodeCommand("it's", "powershell.exe")).toBe("opencode --prompt 'it''s'");
+    expect(powershellQuote("a'b")).toBe("'a''b'");
+    expect(cmdQuote('say "hi"')).toBe('"say \\"hi\\""');
+  });
+
+  it("submits with CR so PowerShell/PSReadLine accepts the line", () => {
+    expect(enterSequence()).toBe("\r");
   });
 });
 

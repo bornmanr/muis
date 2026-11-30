@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { OscParser } from "./osc";
+import { OscParser, fileUrlPath } from "./osc";
 
 const enc = new TextEncoder();
 const ESC = "\x1b";
@@ -9,6 +9,16 @@ describe("OscParser", () => {
     const p = new OscParser();
     const ev = p.push(enc.encode(`${ESC}]7;file://veldmuis/home/user\x07`));
     expect(ev).toEqual([{ type: "cwd", path: "/home/user" }]);
+  });
+
+  it("normalizes Windows file URLs, drive roots and UNC shares", () => {
+    expect(fileUrlPath("file:///C:/Users/Me/My%20Code", true)).toBe("C:/Users/Me/My Code");
+    expect(fileUrlPath("file://C:/Users/Me", true)).toBe("C:/Users/Me");
+    expect(fileUrlPath("file:///C:/", true)).toBe("C:/");
+    expect(fileUrlPath("file://server/share/dir", true)).toBe("\\\\server\\share\\dir");
+    expect(fileUrlPath("file://localhost/C:/Users", true)).toBe("C:/Users");
+    // A POSIX host part is the machine name, not a share.
+    expect(fileUrlPath("file://veldmuis/home/user", false)).toBe("/home/user");
   });
 
   it("reads OSC 0/2 titles with BEL or ST terminators", () => {

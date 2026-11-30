@@ -36,7 +36,8 @@ design/mock.html     superseded Muis Dark mock (kept for history)
 
 ## Build
 
-Needs Rust (rustup) and Node. From the repo root:
+Needs Rust (rustup) and a supported Node: 20.19+, 22.12+, or 24+ (odd
+releases such as 21 are not supported by Vite). From the repo root:
 
 ```sh
 cargo build
@@ -92,7 +93,7 @@ neither needing admin, WebView2, or the Windows SDK:
 
 | Host | Needs | Use when |
 |---|---|---|
-| **Node host** (`npm start`) | Node 20+ | always — it starts no binary of its own |
+| **Node host** (`npm start`) | Node 20.19+, 22.12+, or 24+ | always — it starts no binary of its own |
 | **Rust host** (`cargo build -p muis-server`) | rustup, GNU host | the machine allows locally built binaries |
 
 Start with the Node host on a managed machine: the only executable it starts is
@@ -171,6 +172,13 @@ The hook also carries Codex's `thread-id`, so a tab that ran Codex resumes
 that exact chat with `codex resume <id>` after muis restarts. Tabs that never
 finished a turn fall back to the newest rollout in the same folder. opencode
 tabs keep resuming through the TUI plugin.
+
+Settings → Agents → **Set up Codex notify hook** writes the same entry without
+replacing an existing `notify` line, and shows the lifecycle hook argv. Those
+hooks run with JSON on stdin, so add `--hook` to the helper; they bind a brand
+new or resumed thread before its first completed turn. Two tabs in the same
+folder are never given the same chat: saved ids are reserved, and when several
+unclaimed chats match, clicking the tab asks which one to resume.
 
 ### Rust host
 

@@ -79,6 +79,9 @@ export class WsTransport implements Transport {
   private socket: WebSocket | null = null;
   private queue: string[] = [];
   private handler: ((sessionId: string, frame: WorkerToUi) => void) | null = null;
+  private disconnectHandlers = new Set<() => void>();
+  /** Once closed there is no pool to reopen; drop input instead of queuing. */
+  private closed = false;
 
   constructor() {
     this.connect();
@@ -99,12 +102,16 @@ export class WsTransport implements Transport {
     socket.onmessage = (message) => this.receive(String(message.data));
     socket.onclose = () => {
       this.socket = null;
+      this.closed = true;
       // No auto-reconnect: the pool lives and dies with the connection, so a
       // silently reopened socket would look alive while every pty is gone.
-      // A reload is the honest recovery.
+      // A reload is the honest recovery. Drop queued input so it can never
+      // replay into a different shell.
+      this.queue = [];
       const w = window as unknown as { __muisErrors?: string[] };
       w.__muisErrors ??= [];
       w.__muisErrors.push("serve socket closed");
+      for (const cb of this.disconnectHandlers) cb();
     };
   }
 
@@ -132,6 +139,7 @@ export class WsTransport implements Transport {
   }
 
   private post(payload: Record<string, unknown>): void {
+    if (this.closed) return;
     const line = JSON.stringify(payload);
     if (this.socket?.readyState === WebSocket.OPEN) this.socket.send(line);
     else this.queue.push(line);
@@ -151,6 +159,27 @@ export class WsTransport implements Transport {
 
   onEvent(cb: (sessionId: string, frame: WorkerToUi) => void): void {
     this.handler = cb;
+  }
+
+  onDisconnect(cb: () => void): void {
+    this.disconnectHandlers.add(cb);
+  }
+}
+
+/**
+ * Flush the latest layout during page unload. `fetch` is cancelled with the
+ * page; a beacon is the one request the browser promises to deliver, and its
+ * body is the same JSON shape `/rpc/sessions_save` expects.
+ */
+export function saveBeacon(json: string): boolean {
+  if (!IS_SERVE || typeof navigator.sendBeacon !== "function") return false;
+  try {
+    return navigator.sendBeacon(
+      withToken("/rpc/sessions_save"),
+      new Blob([JSON.stringify({ json })], { type: "application/json" }),
+    );
+  } catch {
+    return false;
   }
 }
 

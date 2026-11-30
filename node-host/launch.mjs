@@ -142,6 +142,29 @@ function portFree(port) {
   });
 }
 
+/** True for the JSON our host answers on `/identity`. */
+export function isMuisIdentity(value) {
+  return Boolean(value && typeof value === "object" && value.app === "muis");
+}
+
+/**
+ * Ask whoever owns `port` whether it is muis. A busy port alone proves
+ * nothing: an unrelated dev server must not be treated as a running muis.
+ * Returns the identity object, or null when this is not our host.
+ */
+export async function probeMuis(port, { timeout = 1500, fetchImpl = fetch } = {}) {
+  try {
+    const response = await fetchImpl(`http://127.0.0.1:${port}/identity`, {
+      signal: AbortSignal.timeout(timeout),
+    });
+    if (!response.ok) return null;
+    const value = await response.json();
+    return isMuisIdentity(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
 function parse(argv) {
   const options = { port: null, app: false, tab: false, native: false, passthrough: [] };
   for (let i = 0; i < argv.length; i++) {
@@ -223,20 +246,38 @@ function serverUrl(child) {
   });
 }
 
-async function openNative(url, child) {
-  let win = await openNativeWindow(url, {
+/**
+ * Open the native window and fall back to a browser app window if it fails.
+ *
+ * Only a window that actually loaded owns the host. Closing a broken WebView2
+ * window during fallback must not terminate the backend the browser fallback
+ * is about to use, so the kill is gated on `healthy`. Injected pieces keep
+ * that rule testable without WebView2.
+ */
+export async function openNativeWithFallback(
+  url,
+  {
+    child,
+    openWindow = openNativeWindow,
+    wait = waitForNativePage,
+    fallback = (target) => openBrowser(target, { app: true }),
+    warn = (message) => console.warn(message),
+  } = {},
+) {
+  let healthy = false;
+  let win = await openWindow(url, {
     onClose: () => {
-      child?.kill();
+      if (healthy) child?.kill();
     },
     onError: (error) => {
-      console.warn(`muis: native window unavailable (${error.message})`);
+      warn(`muis: native window unavailable (${error.message})`);
     },
   });
   // The addon creates the webview on a later tick, so a WebView2 failure is
   // never thrown above. Treat a window that never starts loading as broken
   // and use the browser fallback instead of leaving a dead native window.
-  if (win && !(await waitForNativePage(win))) {
-    console.warn("muis: native window did not load");
+  if (win && !(await wait(win))) {
+    warn("muis: native window did not load");
     try {
       win.close();
     } catch {
@@ -245,10 +286,11 @@ async function openNative(url, child) {
     win = null;
   }
   if (!win) {
-    console.warn("muis: opening a Chromium/Edge app window instead");
-    openBrowser(url, { app: true });
+    warn("muis: opening a Chromium/Edge app window instead");
+    fallback(url);
     return null;
   }
+  healthy = true;
   if (process.env.MUIS_LOG === "debug") {
     win.onPageLoad?.((event, pageUrl) => {
       console.log(`muis native: ${event} ${pageUrl}`);
@@ -257,9 +299,13 @@ async function openNative(url, child) {
   return win;
 }
 
+async function openNative(url, child) {
+  return openNativeWithFallback(url, { child });
+}
+
 async function main() {
   const options = parse(process.argv.slice(2));
-  const port = options.port ?? DEFAULT_PORT;
+  let port = options.port ?? DEFAULT_PORT;
   const dist = resolveDist();
   const checkout = isCheckout();
   const noOpen = options.passthrough.includes("--no-open");
@@ -276,26 +322,34 @@ async function main() {
     return;
   }
 
-  // A second double-click should bring the window back, not start a second
-  // server on a different port.
+  // A second double-click should reuse the running host, but only after
+  // proving the listener is muis. A busy port owned by another app is not a
+  // reason to attach (or skip starting our own server).
   if (port !== 0 && !(await portFree(port))) {
-    const url = `http://127.0.0.1:${port}/`;
-    console.log(`muis is already running: ${url}`);
-    if (!noOpen) {
-      if (options.native) {
-        const win = await openNative(url);
-        // A broken native attempt leaves the addon's event pump running.
-        // Once the fallback window is open, this process has nothing to do.
-        if (!win) process.exit(0);
-        win.onClose(() => process.exit(0));
-      } else {
-        // The running instance already owns the WebView2 profile, so a second
-        // native window can fail with "Access is denied". An app window gives
-        // it a second surface without creating another webview.
-        openBrowser(url, { app: options.app || wantsNative(options) });
+    const identity = await probeMuis(port);
+    if (!identity) {
+      console.warn(`muis: port ${port} is in use by another app; letting the OS pick one`);
+      port = 0;
+    } else {
+      const url = `http://127.0.0.1:${port}/`;
+      console.log(`muis is already running: ${url}`);
+      if (!noOpen) {
+        if (options.native) {
+          const win = await openNative(url);
+          // A broken native attempt leaves the addon's event pump running.
+          // Once the fallback window is open, this process has nothing to do.
+          if (!win) process.exit(0);
+          win.onClose(() => process.exit(0));
+        } else {
+          // The running instance already owns the WebView2 profile, so a
+          // second native window can fail with "Access is denied". An app
+          // window gives it a second surface without creating another
+          // webview; the host still owns every pty.
+          openBrowser(url, { app: options.app || wantsNative(options) });
+        }
       }
+      return;
     }
-    return;
   }
 
   if (checkout && !existsSync(path.join(HERE, "node_modules"))) {

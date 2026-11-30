@@ -84,6 +84,23 @@ describe("tabLabel", () => {
     expect(tabLabel("Terminal 1", false, null)).toBe("Terminal 1");
   });
 
+  it("ignores Windows shell and executable paths", () => {
+    expect(tabLabel("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", false, "codex")).toBe(
+      "codex",
+    );
+    expect(tabLabel("C:\\Users\\Me", false, "ls")).toBe("ls");
+    expect(tabLabel("\\\\server\\share", false, "ls")).toBe("ls");
+    expect(tabLabel("pwsh.exe", false, "ls")).toBe("ls");
+  });
+
+  it("prefers the conversation name over the launching command", () => {
+    expect(tabLabel("Terminal 1", false, "codex resume 01a1", "Fix the clock")).toBe(
+      "Fix the clock",
+    );
+    expect(tabLabel("pinned", true, "codex", "Fix the clock")).toBe("pinned");
+    expect(tabLabel("Terminal 1", false, "codex", "")).toBe("codex");
+  });
+
   it("keeps a pinned (manual) name", () => {
     expect(tabLabel("deploy", true, "cargo test")).toBe("deploy");
   });
