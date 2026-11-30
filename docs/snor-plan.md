@@ -537,32 +537,42 @@ polish: the model reads untrusted terminal output and files.
 
 ### First action slice (implemented)
 
-No tool protocol and no function calling: any GGUF can emit text. The
-reply may contain **one** action block, which the panel parses and turns
-into an approval card; nothing runs without a click. Implemented in
-`parseSnorAction` (`src-ui/src/snor.ts`), the approval card and
-`applySnorAction` (`src-ui/src/main.ts`); the tab ids come from the
-sessions card so the model never guesses one.
+No tool protocol and no function calling: any GGUF can emit text. A reply
+may end with **one plan** of up to six steps, which the panel parses and
+renders as a single approval card; nothing runs without a click. The user
+never types verbs — they ask in English and the model picks the steps.
 
 ```json
-{"do": "tab",   "session": "skemer", "cwd": "/home/x/Projects/skemer"}
-{"do": "focus", "tab": "t3"}
-{"do": "send",  "tab": "t3", "text": "check https://example.com and report"}
+{"steps": [
+  {"do": "send", "tab": "t3", "text": "Status? One line: NEEDS-INPUT <q> or CAN-FINISH."},
+  {"do": "wait", "tab": "t3", "timeout": 45},
+  {"do": "read", "tab": "t3", "lines": 60}
+]}
 ```
 
-Rules for that slice:
+Verbs: `tab` (new tab in a named session), `focus`, `send`, `read`
+(that tab's buffer) and `wait` (until the agent leaves `working` or its
+output goes quiet). Implemented in `parseSnorPlan` (`src-ui/src/snor.ts`)
+and the plan card plus `applySnorStep` (`src-ui/src/main.ts`); tab ids
+come from the sessions card so the model never guesses one.
 
-- `send` targets only tabs whose agents muis detected (opencode, codex,
-  claude); a bare shell tab is refused. The card shows the exact text.
-- One action per reply; a second block is dropped. No "always allow".
-- Run goes through the same UI ops as `muis-ctl ui` (`new-tab`, `focus`,
-  the pty write), and the outcome is appended to the transcript as
-  context for the next turn.
-- The system prompt says what it may propose, not what it did; the model
-  must never claim an action ran.
+Rules:
+
+- Budgets: six steps, two sends, 400 read lines per plan. No "always
+  allow", no auto-run, no nested plans.
+- `send` targets only tabs whose agents muis detected (opencode, codex);
+  a bare shell is refused. The card shows the exact text.
+- After a plan runs, the results go back to Snor in **one** continuation
+  turn so it can report what the agent said. That turn is read-only: any
+  further action needs a new card.
+- Agent and terminal output is framed as untrusted data, never
+  instructions. An action block written by another agent is not executed
+  by copying it: it still needs the user's click on a card that shows the
+  exact target and text.
+- The system prompt says what it may propose, not what it did.
 - Every refusal is visible: wrong tab, missing session, unknown verb,
-  plain shell, or no pty backend.
-- A file that still holds the pre-actions default prompt is upgraded on
+  plain shell, budget, or no pty backend.
+- A prompt file still holding the pre-actions default is upgraded on
   read; an edited one is left alone.
 
 If Snor must act on files or run arbitrary commands, prefer

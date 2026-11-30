@@ -15,14 +15,16 @@ export interface SnorTurn {
   /** Where the attached context came from, for the transcript note. */
   source?: string;
   /**
-   * Window action the model proposed. Rendered as an approval card and never
+   * Window plan the model proposed. Rendered as one approval card and never
    * serialized: a pending approval must not survive a restart.
    */
-  action?: SnorAction;
-  /** Set once the user ran or dismissed the action. */
-  actionState?: "ran" | "cancelled" | "failed";
-  /** Result or refusal shown under the card. */
-  actionNote?: string;
+  steps?: SnorStep[];
+  /** Per-step result lines, filled in as the plan runs. */
+  stepResults?: string[];
+  /** Set once the user ran or dismissed the plan. */
+  planState?: "ran" | "cancelled" | "failed";
+  /** Refusal or failure shown under the card. */
+  planNote?: string;
 }
 
 export interface SnorHistory {
@@ -260,56 +262,35 @@ export function scrubSecrets(text: string): string {
 }
 
 /**
- * A window action Snor may propose. The panel renders an approval card and
- * the user runs it; nothing here executes on its own.
+ * One step of a window plan Snor may propose. The panel renders the whole
+ * plan as one approval card and the user runs it; nothing executes on its own.
  */
-export type SnorAction =
+export type SnorStep =
   | { do: "tab"; session: string; cwd?: string }
   | { do: "focus"; tab: string }
-  | { do: "send"; tab: string; text: string };
+  | { do: "send"; tab: string; text: string }
+  | { do: "read"; tab: string; lines: number }
+  | { do: "wait"; tab: string; timeout: number };
 
 export interface SnorParsedReply {
-  /** The reply with the action block removed. */
+  /** The reply with the plan block removed. */
   text: string;
-  action: SnorAction | null;
-  /** Set when a block looked like an action but was rejected. */
+  /** Steps to run, in order; empty when the reply proposes nothing. */
+  steps: SnorStep[];
+  /** Set when a block looked like a plan but was rejected. */
   error?: string;
 }
 
 /** Longest line Snor may type into a tab. */
 export const SNOR_MAX_ACTION_TEXT = 2000;
+/** Plan bounds: enough for ask/wait/read, small enough to read at a glance. */
+export const SNOR_MAX_PLAN_STEPS = 6;
+export const SNOR_MAX_PLAN_SENDS = 2;
+export const SNOR_MAX_PLAN_LINES = 400;
+export const SNOR_MAX_READ_LINES = 200;
+export const SNOR_MAX_WAIT_SECONDS = 60;
 
 const ACTION_FENCE = /```(?:json)?[ \t]*\r?\n([\s\S]*?)```/g;
-
-/**
- * Pull the first fenced JSON block that carries a `do` key out of a reply.
- * Other code blocks — command examples, diffs — are left alone, and a block
- * that parses but fails validation is reported instead of run.
- */
-export function parseSnorAction(reply: string): SnorParsedReply {
-  const source = reply ?? "";
-  ACTION_FENCE.lastIndex = 0;
-  for (let match = ACTION_FENCE.exec(source); match; match = ACTION_FENCE.exec(source)) {
-    let raw: unknown;
-    try {
-      raw = JSON.parse(match[1]);
-    } catch {
-      continue;
-    }
-    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
-    if (!("do" in (raw as Record<string, unknown>))) continue;
-    const text = stripActionBlock(source, match[0]);
-    const parsed = validateAction(raw as Record<string, unknown>);
-    return parsed.ok ? { text, action: parsed.action } : { text, action: null, error: parsed.error };
-  }
-  return { text: source, action: null };
-}
-
-function stripActionBlock(source: string, block: string): string {
-  const at = source.indexOf(block);
-  const without = at < 0 ? source : source.slice(0, at) + source.slice(at + block.length);
-  return without.replace(/\n{3,}/g, "\n\n").trim();
-}
 
 /** Field text: trimmed, non-empty, capped, no NUL. */
 type Field = { ok: true; value: string } | { ok: false; error: string };
@@ -324,42 +305,125 @@ function field(value: unknown, max: number, name: string): Field {
   return { ok: true, value: text };
 }
 
-type Validated = { ok: true; action: SnorAction } | { ok: false; error: string };
+function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  const n = typeof value === "number" ? Math.floor(value) : fallback;
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
 
-function validateAction(raw: Record<string, unknown>): Validated {
+type Validated = { ok: true; step: SnorStep } | { ok: false; error: string };
+
+function validateStep(raw: Record<string, unknown>): Validated {
   const verb = raw.do;
   if (verb === "tab") {
     const session = field(raw.session, 64, "session");
     if (!session.ok) return session;
     if (raw.cwd === undefined || raw.cwd === null || raw.cwd === "") {
-      return { ok: true, action: { do: "tab", session: session.value } };
+      return { ok: true, step: { do: "tab", session: session.value } };
     }
     const cwd = field(raw.cwd, 512, "cwd");
     if (!cwd.ok) return cwd;
-    return { ok: true, action: { do: "tab", session: session.value, cwd: cwd.value } };
+    return { ok: true, step: { do: "tab", session: session.value, cwd: cwd.value } };
   }
   if (verb === "focus") {
     const tab = field(raw.tab, 64, "tab");
     if (!tab.ok) return tab;
-    return { ok: true, action: { do: "focus", tab: tab.value } };
+    return { ok: true, step: { do: "focus", tab: tab.value } };
   }
   if (verb === "send") {
     const tab = field(raw.tab, 64, "tab");
     if (!tab.ok) return tab;
     const text = field(raw.text, SNOR_MAX_ACTION_TEXT, "text");
     if (!text.ok) return text;
-    return { ok: true, action: { do: "send", tab: tab.value, text: text.value } };
+    return { ok: true, step: { do: "send", tab: tab.value, text: text.value } };
+  }
+  if (verb === "read") {
+    const tab = field(raw.tab, 64, "tab");
+    if (!tab.ok) return tab;
+    return {
+      ok: true,
+      step: { do: "read", tab: tab.value, lines: clampNumber(raw.lines, 80, 1, SNOR_MAX_READ_LINES) },
+    };
+  }
+  if (verb === "wait") {
+    const tab = field(raw.tab, 64, "tab");
+    if (!tab.ok) return tab;
+    return {
+      ok: true,
+      step: { do: "wait", tab: tab.value, timeout: clampNumber(raw.timeout, 45, 1, SNOR_MAX_WAIT_SECONDS) },
+    };
   }
   return { ok: false, error: `unknown action: ${String(verb)}` };
 }
 
-/** One-line summary of an action for the approval card. */
-export function describeSnorAction(action: SnorAction): string {
-  if (action.do === "tab") {
-    return `open a tab in session ${action.session}${action.cwd ? ` at ${action.cwd}` : ""}`;
+/** Enforce the plan budget so one reply cannot queue unbounded work. */
+function planBudget(steps: SnorStep[]): string | null {
+  if (steps.length > SNOR_MAX_PLAN_STEPS) {
+    return `plan has ${steps.length} steps; the limit is ${SNOR_MAX_PLAN_STEPS}`;
   }
-  if (action.do === "focus") return `focus tab ${action.tab}`;
-  return `send a line to tab ${action.tab}`;
+  const sends = steps.filter((step) => step.do === "send").length;
+  if (sends > SNOR_MAX_PLAN_SENDS) {
+    return `plan sends ${sends} times; the limit is ${SNOR_MAX_PLAN_SENDS}`;
+  }
+  const lines = steps.reduce((sum, step) => sum + (step.do === "read" ? step.lines : 0), 0);
+  if (lines > SNOR_MAX_PLAN_LINES) {
+    return `plan reads ${lines} lines; the limit is ${SNOR_MAX_PLAN_LINES}`;
+  }
+  return null;
+}
+
+/**
+ * Pull the first fenced JSON plan out of a reply. A plan is either a single
+ * step object or `{"steps": [...]}`. Ordinary code fences are left alone,
+ * and a block that parses but fails validation is reported, never run.
+ */
+export function parseSnorPlan(reply: string): SnorParsedReply {
+  const source = reply ?? "";
+  ACTION_FENCE.lastIndex = 0;
+  for (let match = ACTION_FENCE.exec(source); match; match = ACTION_FENCE.exec(source)) {
+    let raw: unknown;
+    try {
+      raw = JSON.parse(match[1]);
+    } catch {
+      continue;
+    }
+    if (typeof raw !== "object" || raw === null || Array.isArray(raw)) continue;
+    const record = raw as Record<string, unknown>;
+    const items = Array.isArray(record.steps) ? record.steps : "do" in record ? [record] : null;
+    if (!items) continue;
+    const text = stripActionBlock(source, match[0]);
+    if (items.length === 0) return { text, steps: [], error: "plan has no steps" };
+    const steps: SnorStep[] = [];
+    for (const item of items) {
+      if (typeof item !== "object" || item === null || Array.isArray(item)) {
+        return { text, steps: [], error: "every step must be an object" };
+      }
+      const parsed = validateStep(item as Record<string, unknown>);
+      if (!parsed.ok) return { text, steps: [], error: parsed.error };
+      steps.push(parsed.step);
+    }
+    const over = planBudget(steps);
+    if (over) return { text, steps: [], error: over };
+    return { text, steps };
+  }
+  return { text: source, steps: [] };
+}
+
+function stripActionBlock(source: string, block: string): string {
+  const at = source.indexOf(block);
+  const without = at < 0 ? source : source.slice(0, at) + source.slice(at + block.length);
+  return without.replace(/\n{3,}/g, "\n\n").trim();
+}
+
+/** One-line summary of a step for the approval card. */
+export function describeSnorStep(step: SnorStep): string {
+  if (step.do === "tab") {
+    return `open a tab in session ${step.session}${step.cwd ? ` at ${step.cwd}` : ""}`;
+  }
+  if (step.do === "focus") return `focus tab ${step.tab}`;
+  if (step.do === "read") return `read the last ${step.lines} lines of tab ${step.tab}`;
+  if (step.do === "wait") return `wait up to ${step.timeout}s for tab ${step.tab}`;
+  return `send a line to tab ${step.tab}`;
 }
 
 /** Compose the user message: their prompt plus the attached context. */

@@ -460,3 +460,6 @@ button.snor-chip:hover{border-color:var(--accent); color:var(--accent)}
 .snor-action-state.ran{color:#9ece6a}
 .snor-action-state.failed,.snor-action-note{color:var(--red)}
 .snor-action-note{font-size:11px; margin-top:3px}
+.snor-plan{display:flex; flex-direction:column; gap:6px}
+.snor-plan-step{display:flex; flex-direction:column; gap:3px; border-left:2px solid var(--border-dark); padding-left:8px}
+.snor-plan-line{color:var(--fg); font-size:11.5px}
