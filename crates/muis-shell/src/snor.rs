@@ -10,6 +10,7 @@
 //! launch; the child starts lazily on the first request.
 
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -19,6 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tauri::{AppHandle, Emitter};
+
+use crate::snor_log;
 
 pub const TOKEN_EVENT: &str = "snor-token";
 pub const DONE_EVENT: &str = "snor-done";
@@ -85,6 +88,8 @@ struct ErrorPayload {
 
 struct Inner {
     child: Option<Child>,
+    /// Last lines of the child's stderr, kept in memory for failures.
+    stderr: Arc<Mutex<VecDeque<String>>>,
     port: Option<u16>,
     key: Option<String>,
     model: Option<String>,
@@ -115,6 +120,7 @@ impl SnorEngine {
         Self {
             inner: Mutex::new(Inner {
                 child: None,
+                stderr: Arc::new(Mutex::new(VecDeque::new())),
                 port: None,
                 key: None,
                 model: None,
@@ -181,18 +187,50 @@ impl SnorEngine {
             .ok_or("llama-server is not installed (install llama-cpp)")?;
         let port = free_port()?;
         let key = random_key()?;
+        let started = Instant::now();
+        let model_name = model_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| model.to_string());
+        snor_log::event(
+            &log_path(),
+            "engine_start",
+            &[
+                ("model", model_name),
+                ("server", server.to_string_lossy().into_owned()),
+                ("port", port.to_string()),
+                ("ctx", ctx_size.to_string()),
+                ("ngl", gpu_layers.to_string()),
+            ],
+        );
 
-        let child = Command::new(&server)
+        let mut child = Command::new(&server)
             .args(server_args(model_path, port, &key, ctx_size, gpu_layers))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            // Captured into a small in-memory tail: written to the log only
+            // when the child fails, never to disk line by line.
+            .stderr(Stdio::piped())
             .spawn()
-            .map_err(|e| format!("cannot start {}: {e}", server.display()))?;
+            .map_err(|e| {
+                snor_log::event(&log_path(), "engine_spawn_failed", &[("error", e.to_string())]);
+                format!("cannot start {}: {e}", server.display())
+            })?;
+
+        let tail = Arc::new(Mutex::new(VecDeque::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let sink = Arc::clone(&tail);
+            std::thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    snor_log::push_tail(&sink, line);
+                }
+            });
+        }
 
         {
             let mut inner = self.inner.lock().unwrap();
             inner.child = Some(child);
+            inner.stderr = tail;
             inner.port = Some(port);
             inner.key = Some(key);
             inner.model = Some(model.to_string());
@@ -204,12 +242,29 @@ impl SnorEngine {
         let deadline = Instant::now() + START_TIMEOUT;
         loop {
             if self.health(port) {
+                snor_log::event(
+                    &log_path(),
+                    "engine_ready",
+                    &[("ms", started.elapsed().as_millis().to_string())],
+                );
                 let mut inner = self.inner.lock().unwrap();
                 inner.state = SnorState::Ready;
                 return Ok(status_of(&inner));
             }
             if let Some(status) = self.exited_early() {
-                let message = format!("llama-server exited during start ({status})");
+                let tail = self.stderr_tail();
+                snor_log::event(
+                    &log_path(),
+                    "engine_exit",
+                    &[("phase", "start".into()), ("status", status.clone()), ("stderr", tail.clone())],
+                );
+                let message = match tail.is_empty() {
+                    true => format!("llama-server exited during start ({status})"),
+                    false => format!(
+                        "llama-server exited during start ({status}): {}",
+                        tail.chars().take(300).collect::<String>()
+                    ),
+                };
                 let mut inner = self.inner.lock().unwrap();
                 inner.state = SnorState::Error;
                 inner.error = Some(message.clone());
@@ -217,8 +272,20 @@ impl SnorEngine {
                 return Err(message);
             }
             if Instant::now() >= deadline {
+                let tail = self.stderr_tail();
+                snor_log::event(
+                    &log_path(),
+                    "engine_timeout",
+                    &[("ms", started.elapsed().as_millis().to_string()), ("stderr", tail.clone())],
+                );
                 self.stop();
-                let message = "llama-server did not become ready in time".to_string();
+                let message = match tail.is_empty() {
+                    true => "llama-server did not become ready in time".to_string(),
+                    false => format!(
+                        "llama-server did not become ready in time: {}",
+                        tail.chars().take(300).collect::<String>()
+                    ),
+                };
                 let mut inner = self.inner.lock().unwrap();
                 inner.state = SnorState::Error;
                 inner.error = Some(message.clone());
@@ -226,6 +293,11 @@ impl SnorEngine {
             }
             std::thread::sleep(HEALTH_POLL);
         }
+    }
+
+    fn stderr_tail(&self) -> String {
+        let inner = self.inner.lock().unwrap();
+        snor_log::tail_text(&inner.stderr)
     }
 
     fn health(&self, port: u16) -> bool {
@@ -255,6 +327,9 @@ impl SnorEngine {
     pub fn stop(&self) {
         self.cancel.store(true, Ordering::SeqCst);
         let mut inner = self.inner.lock().unwrap();
+        if inner.child.is_some() {
+            snor_log::event(&log_path(), "engine_stop", &[]);
+        }
         if let Some(mut child) = inner.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -328,13 +403,47 @@ impl SnorEngine {
         })
     }
 
+    /// Time and log one request; the body does the actual streaming.
     fn stream_with(
         &self,
         port: u16,
         key: &str,
         req: ChatRequest,
-        on_token: impl FnMut(String),
+        mut on_token: impl FnMut(String),
     ) -> Result<(), String> {
+        let started = Instant::now();
+        let turns = req.messages.len();
+        let chars_in = req.messages.iter().map(|m| m.content.len()).sum::<usize>()
+            + req.system.as_deref().map(str::len).unwrap_or(0);
+        let result = self.stream_body(port, key, req, &mut on_token);
+        let ms = started.elapsed().as_millis().to_string();
+        match &result {
+            Ok(tokens) => snor_log::event(
+                &log_path(),
+                "request_ok",
+                &[
+                    ("ms", ms),
+                    ("tokens", tokens.to_string()),
+                    ("turns", turns.to_string()),
+                    ("chars_in", chars_in.to_string()),
+                ],
+            ),
+            Err(error) => snor_log::event(
+                &log_path(),
+                "request_error",
+                &[("ms", ms), ("turns", turns.to_string()), ("error", error.clone())],
+            ),
+        }
+        result.map(|_| ())
+    }
+
+    fn stream_body(
+        &self,
+        port: u16,
+        key: &str,
+        req: ChatRequest,
+        on_token: &mut dyn FnMut(String),
+    ) -> Result<usize, String> {
         let mut messages = Vec::with_capacity(req.messages.len() + 1);
         if let Some(system) = req.system.filter(|s| !s.trim().is_empty()) {
             messages.push(ChatMessage {
@@ -374,7 +483,12 @@ impl SnorEngine {
         }
 
         let mut reader = BufReader::new(resp);
-        pump_sse(&mut reader, &self.cancel, on_token)
+        let mut tokens = 0usize;
+        pump_sse(&mut reader, &self.cancel, |text| {
+            tokens += 1;
+            on_token(text);
+        })?;
+        Ok(tokens)
     }
 }
 
@@ -388,6 +502,11 @@ impl Drop for SnorEngine {
             }
         }
     }
+}
+
+/// Where the local-only Snor log lives. Nothing else writes it.
+fn log_path() -> std::path::PathBuf {
+    muis_core::paths::log_dir().join("snor.log")
 }
 
 fn status_of(inner: &Inner) -> SnorStatus {

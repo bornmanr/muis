@@ -16,6 +16,7 @@ mod persist;
 mod shell_integration;
 mod snor;
 mod snor_models;
+mod snor_log;
 mod snor_prompt;
 mod snor_tools;
 
@@ -742,6 +743,19 @@ fn snor_cancel(engine: tauri::State<'_, Arc<SnorEngine>>) {
     engine.cancel();
 }
 
+/* ---------------- Snor local log ---------------- */
+
+/// One plan step, recorded locally by the panel. Metadata only: the verb,
+/// the target and the outcome line, never the text that was sent.
+#[tauri::command]
+fn snor_action_log(step: String, outcome: String) {
+    snor_log::event(
+        &muis_core::paths::log_dir().join("snor.log"),
+        "plan_step",
+        &[("step", step), ("outcome", outcome)],
+    );
+}
+
 /* ---------------- Snor system prompt ---------------- */
 
 /// Path of the user-editable prompt file. Reading it seeds the file when it
@@ -1023,6 +1037,7 @@ fn main() {
             snor_model_delete,
             snor_prompt_path,
             snor_prompt_load,
+            snor_action_log,
             ui_reply
         ])
         .setup(|app| {

@@ -362,8 +362,9 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
   opencode todo counts come from the muis plugin). Snor may also propose
   one plan per reply (`tab`, `focus`, `send`, `read`, `wait`); it renders
   as a card and only runs when you click Run plan, `send` refuses plain
-  shells, and the results come back to it so it can answer. See
-  `docs/snor-plan.md`.
+  shells, and the results come back to it so it can answer. A local-only
+  metadata log lives in `~/.local/share/muis/logs/snor.log` (no prompt
+  text, never uploaded). See `docs/snor-plan.md`.
 - Agent state: `muis-agent report <working|blocked|done|idle> [--agent NAME]
   [--model NAME] [--session ses_ID]` tells the tab what the agent is doing.
   `blocked` is the state that cannot be inferred from output — it puts the

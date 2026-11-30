@@ -20,7 +20,15 @@ pub fn write_json(path: &Path, json: &str) -> Result<(), String> {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let pretty = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())?;
-    std::fs::write(path, pretty).map_err(|e| e.to_string())
+    std::fs::write(path, pretty).map_err(|e| e.to_string())?;
+    // Conversations and settings are the user's own data; keep them private
+    // to the account even when the umask is loose.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -33,6 +41,16 @@ mod tests {
     fn tmp(name: &str) -> std::path::PathBuf {
         let n = N.fetch_add(1, Ordering::SeqCst);
         std::env::temp_dir().join(format!("muis-persist-{n}-{name}"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn written_json_is_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let path = tmp("mode.json");
+        write_json(&path, r#"{"a":1}"#).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
     }
 
     #[test]
