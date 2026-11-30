@@ -7,6 +7,7 @@ import {
   buildSessionsCard,
   describeSnorStep,
   parseSnorPlan,
+  snorWaitDecision,
   buildSnorContext,
   estimateSnorTokens,
   formatBytes,
@@ -388,5 +389,48 @@ describe("snor actions", () => {
       "open a tab in session muis at /repo",
     );
     expect(describeSnorStep({ do: "focus", tab: "t2" })).toBe("focus tab t2");
+  });
+});
+
+describe("snor wait decision", () => {
+  const base = { baseline: 1000, lastAt: 1000, quietFor: 0, remaining: 30_000, timeout: 45 };
+
+  it("keeps waiting while the agent is working", () => {
+    expect(snorWaitDecision({ ...base, state: "working", lastAt: 2000 })).toEqual({ done: false });
+    expect(snorWaitDecision({ ...base, state: "working", remaining: 0 })).toEqual({
+      done: true,
+      note: "still working after 45s",
+    });
+  });
+
+  it("finishes as soon as the agent leaves working", () => {
+    expect(snorWaitDecision({ ...base, state: "blocked" })).toEqual({
+      done: true,
+      note: "agent is blocked",
+    });
+    expect(snorWaitDecision({ ...base, state: "idle" })).toEqual({
+      done: true,
+      note: "agent is idle",
+    });
+  });
+
+  it("needs new output before calling it quiet", () => {
+    // Output older than the baseline is not an answer.
+    expect(snorWaitDecision({ ...base, lastAt: 900, quietFor: 0 })).toEqual({ done: false });
+    expect(snorWaitDecision({ ...base, lastAt: 2500, quietFor: 1600 })).toEqual({
+      done: true,
+      note: "output went quiet",
+    });
+  });
+
+  it("reports the timeout honestly", () => {
+    expect(snorWaitDecision({ ...base, remaining: 0 })).toEqual({
+      done: true,
+      note: "no new output within 45s",
+    });
+    expect(snorWaitDecision({ ...base, lastAt: 2000, remaining: 0 })).toEqual({
+      done: true,
+      note: "still busy after 45s",
+    });
   });
 });

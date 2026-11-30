@@ -415,6 +415,51 @@ function stripActionBlock(source: string, block: string): string {
   return without.replace(/\n{3,}/g, "\n\n").trim();
 }
 
+/**
+ * Decide whether a `wait` step is done. Kept pure so the tricky part —
+ * telling "the agent has not answered yet" from "the agent answered" —
+ * is testable without timers or a DOM.
+ */
+export interface SnorWaitInput {
+  /** Agent state, when muis knows one; `working` means it is busy. */
+  state?: string | null;
+  /** Latest output timestamp for the tab. */
+  lastAt: number;
+  /** Output timestamp recorded when the wait started. */
+  baseline: number;
+  /** How long the output has been quiet, in ms. */
+  quietFor: number;
+  /** Milliseconds left before the step gives up. */
+  remaining: number;
+  /** The step's timeout, for the note. */
+  timeout: number;
+}
+
+export type SnorWaitDecision = { done: false } | { done: true; note: string };
+
+/** A tab counts as answered once its output has been quiet this long. */
+export const SNOR_QUIET_MS = 1500;
+
+export function snorWaitDecision(input: SnorWaitInput): SnorWaitDecision {
+  const sawOutput = input.lastAt > input.baseline;
+  if (input.state === "working") {
+    return input.remaining <= 0
+      ? { done: true, note: `still working after ${input.timeout}s` }
+      : { done: false };
+  }
+  if (input.state) return { done: true, note: `agent is ${input.state}` };
+  if (sawOutput && input.quietFor >= SNOR_QUIET_MS) {
+    return { done: true, note: "output went quiet" };
+  }
+  if (input.remaining <= 0) {
+    return {
+      done: true,
+      note: sawOutput ? `still busy after ${input.timeout}s` : `no new output within ${input.timeout}s`,
+    };
+  }
+  return { done: false };
+}
+
 /** One-line summary of a step for the approval card. */
 export function describeSnorStep(step: SnorStep): string {
   if (step.do === "tab") {
