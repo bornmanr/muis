@@ -25,6 +25,12 @@ export interface AppConfig {
   workspaceThemes: Record<string, string>;
   /** Park finished agent tabs after this many idle minutes; 0 disables. */
   parkAfterMinutes: number;
+  /**
+   * Run Codex without its shared app-server daemon. Codex 0.157+ otherwise
+   * lets one daemon serve every tab, and lifecycle hooks inherit the first
+   * tab's `MUIS_TAB_ID`; standalone mode keeps each tab's hook report exact.
+   */
+  codexStandalone: boolean;
   /** Local assistant (Snor) settings; the engine is optional. */
   snor: SnorConfig;
 }
@@ -138,6 +144,7 @@ export function defaultConfig(): AppConfig {
     statusbar: {},
     workspaceThemes: {},
     parkAfterMinutes: 30,
+    codexStandalone: false,
     snor: defaultSnorConfig(),
   };
 }
@@ -219,6 +226,8 @@ export function configFromJSON(json: string): AppConfig {
       typeof r.parkAfterMinutes === "number" && Number.isFinite(r.parkAfterMinutes)
         ? Math.min(1440, Math.max(0, Math.floor(r.parkAfterMinutes)))
         : base.parkAfterMinutes,
+    codexStandalone:
+      typeof r.codexStandalone === "boolean" ? r.codexStandalone : base.codexStandalone,
     snor: snorConfigFromJSON(r.snor),
   };
 }

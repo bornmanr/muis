@@ -3619,6 +3619,10 @@ for (const s of ["block", "bar", "underline"]) {
 }
 const optCursorBlink = document.createElement("input");
 optCursorBlink.type = "checkbox";
+const optCodexStandalone = document.createElement("input");
+optCodexStandalone.type = "checkbox";
+optCodexStandalone.title =
+  "Run each tab's codex in its own process. Codex 0.157+ shares one app-server daemon per CODEX_HOME, and hooks inherit the first tab's tab id; standalone mode (--no-daemon) keeps every tab's chat bound to it. Off keeps the shared server so Codex work can continue after detaching.";
 const optBell = document.createElement("select");
 for (const s of ["none", "visual", "audible", "both"]) {
   const o = document.createElement("option");
@@ -3888,6 +3892,7 @@ settingsBody.append(
     settingsRow("Scrollback lines", optScrollback),
   ]),
   settingsSection("Agents", [
+    settingsRow("Standalone Codex", optCodexStandalone),
     settingsRow("Codex integration", codexSetup),
     settingsRow("Delivery check", codexHookCheck),
   ]),
@@ -3917,6 +3922,7 @@ function openSettings(): void {
   optCursorStyle.value = cfg.cursorStyle;
   optCursorBlink.checked = cfg.cursorBlink;
   optBell.value = cfg.bell;
+  optCodexStandalone.checked = cfg.codexStandalone;
   snorPromptHint.textContent = snorPromptPath || "snor-system.md (created on first use)";
   optSnorModel.value = cfg.snor.modelPath ?? "";
   optSnorServer.value = cfg.snor.serverPath ?? "";
@@ -3955,6 +3961,8 @@ function applyConfig(next: AppConfig): void {
 
 async function applySettings(): Promise<void> {
   const size = optFontSize.value.trim();
+  const wantStandalone = optCodexStandalone.checked;
+  const standaloneChanged = wantStandalone !== cfg.codexStandalone;
   cfg = {
     showSessions: optSessions.checked,
     fontSize: size === "" ? null : Math.max(6, Math.min(32, Math.floor(Number(size)) || 0)) || null,
@@ -3972,6 +3980,7 @@ async function applySettings(): Promise<void> {
     ),
     workspaceThemes: cfg.workspaceThemes,
     parkAfterMinutes: cfg.parkAfterMinutes,
+    codexStandalone: wantStandalone,
     snor: {
       ...cfg.snor,
       modelPath: optSnorModel.value.trim() || null,
@@ -3989,6 +3998,31 @@ async function applySettings(): Promise<void> {
   }
   applyConfig(cfg);
   closeSettings();
+  if (standaloneChanged && BACKEND) void applyCodexStandalone(wantStandalone);
+}
+
+/**
+ * Keep Codex's own config in step with the setting. `codex resume` lines
+ * carry the flag anyway, but `daemon_auto_start = false` is what makes a
+ * `codex` the user starts in a tab standalone too.
+ */
+async function applyCodexStandalone(enabled: boolean): Promise<void> {
+  try {
+    const result = await shellCall<{ path?: string; edit?: string }>("codex_standalone_set", {
+      enabled,
+    });
+    if (result?.edit === "conflict") {
+      window.alert(
+        `Codex already sets features.daemon_auto_start = true in ${
+          result.path ?? "~/.codex/config.toml"
+        }. muis left it unchanged; remove that line to make standalone mode apply to every Codex launch.\n\nmuis still adds --no-daemon when it resumes Codex tabs.`,
+      );
+    }
+  } catch (e) {
+    window.alert(
+      `Could not update the Codex config: ${String(e)}\n\nmuis will still add --no-daemon when it resumes Codex tabs, but a codex you start yourself keeps using the shared server.`,
+    );
+  }
 }
 
 settingsSave.addEventListener("click", () => void applySettings());
@@ -4997,7 +5031,7 @@ function chooseRestoreChat(tab: Tab, choices: AgentSessionInfo[]): void {
   claimedCodexSessions.add(pick.id);
   scheduleSave();
   renderTabs();
-  void submitCommand(ws.id, tab.id, codexResume(pick.id)).then((ok) => {
+  void submitCommand(ws.id, tab.id, codexResume(pick.id, cfg.codexStandalone)).then((ok) => {
     if (ok) {
       doneTabs.mark(tab.id, "seen");
       renderSessions();
@@ -5412,7 +5446,7 @@ async function restoreCommandFor(tab: Tab): Promise<string | null> {
       if (known?.title) tab.agentTitle = known.title;
       else if (sessions) void refreshCodexTitle(tab.id, id);
       scheduleSave();
-      return codexResume(id);
+      return codexResume(id, cfg.codexStandalone);
     }
     if (plan.status === "deleted") {
       noticeRestore(
@@ -5439,7 +5473,7 @@ async function restoreCommandFor(tab: Tab): Promise<string | null> {
     if (sessions === null && !codexLastDirs.has(tab.cwd)) {
       codexLastDirs.add(tab.cwd);
       reportDebugStage("codex-resume-last", { cwd: tab.cwd });
-      return codexResumeLast();
+      return codexResumeLast(cfg.codexStandalone);
     }
     return null;
   }

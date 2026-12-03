@@ -503,6 +503,20 @@ async fn codex_sessions() -> Vec<AgentSession> {
     .unwrap_or_default()
 }
 
+/// Opt-in standalone Codex mode. Codex 0.157+ runs the TUI through a shared
+/// `app-server` daemon, which makes lifecycle hooks inherit the first client's
+/// `MUIS_TAB_ID`. Disabling `daemon_auto_start` in Codex's own config is what
+/// covers codex the user launches, not only the resume lines muis types.
+#[tauri::command]
+async fn codex_standalone_set(enabled: bool) -> Result<muis_core::codex::StandaloneEdit, String> {
+    if test_mode() {
+        return Ok(muis_core::codex::StandaloneEdit::Skipped);
+    }
+    tauri::async_runtime::spawn_blocking(move || muis_core::codex::set_standalone(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Directory opencode loads global plugins from.
 fn opencode_plugins_dir() -> Option<PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
@@ -996,6 +1010,7 @@ fn main() {
             install_opencode_plugin,
             opencode_sessions,
             codex_sessions,
+            codex_standalone_set,
             list_subdirs,
             open_url,
             search_history,

@@ -179,6 +179,21 @@ pub async fn dispatch(ctx: Ctx, method: &str, args: &Value) -> Result<Value, Str
             Ok(serde_json::to_value(sessions).map_err(|e| e.to_string())?)
         }
 
+        "codex_standalone_set" => {
+            let enabled = arg(args, &["enabled"])
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if ctx.test_mode {
+                return Ok(json!("skipped"));
+            }
+            let edit =
+                tokio::task::spawn_blocking(move || muis_core::codex::set_standalone(enabled))
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .map_err(|e| e)?;
+            Ok(serde_json::to_value(edit).map_err(|e| e.to_string())?)
+        }
+
         "install_opencode_plugin" => {
             let path = tokio::task::spawn_blocking(opencode::install_plugin)
                 .await
