@@ -2076,12 +2076,16 @@ const TAB_META_TTL_MS = 30_000;
 
 function tabTooltip(
   tab: Tab,
+  label: string,
   agentState: AgentState | null,
   agentText: string | null,
   parked: boolean,
   dead: boolean,
 ): string {
-  if (parked) return "parked — click to resume";
+  // The label is what ellipsizes in the strip, so the tooltip always leads
+  // with the full title; the live metadata follows on its own lines.
+  const head = label ? [label] : [];
+  if (parked) return [...head, "parked — click to resume"].join("\n");
   const parts: string[] = [];
   if (agentText) {
     parts.push(`${agentText} — ${dead ? "exited" : (agentState ?? "unknown")}`);
@@ -2094,8 +2098,8 @@ function tabTooltip(
   }
   const turns = agentStates.turnsOf(tab.id);
   if (turns > 0) parts.push(`${turns} turn${turns === 1 ? "" : "s"}`);
-  if (parts.length === 0) parts.push(tab.cwd);
-  return parts.join("\n");
+  if (parts.length === 0 && tab.cwd !== label) parts.push(tab.cwd);
+  return [...head, ...parts].join("\n");
 }
 
 function loadTabMeta(el: HTMLElement, tab: Tab): void {
@@ -2110,7 +2114,14 @@ function loadTabMeta(el: HTMLElement, tab: Tab): void {
     if (!el.isConnected) return;
     const state = agentStates.stateOf(tab.id, Date.now());
     const dead = activity.exited.has(tab.id);
-    el.title = tabTooltip(tab, state, agentLabel(agentStates.get(tab.id)), parkedTabs.has(tab.id), dead);
+    el.title = tabTooltip(
+      tab,
+      tabLabel(tab),
+      state,
+      agentLabel(agentStates.get(tab.id)),
+      parkedTabs.has(tab.id),
+      dead,
+    );
   });
 }
 
@@ -2158,7 +2169,7 @@ function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
     d.append(el("span", cls, chip));
   }
   const agentText = agentLabel(agentStates.get(tab.id));
-  d.title = tabTooltip(tab, agentState, agentText, parked, dead);
+  d.title = tabTooltip(tab, label, agentState, agentText, parked, dead);
   d.addEventListener("mouseenter", () => loadTabMeta(d, tab));
   if (agentState === "blocked") d.classList.add("blocked");
   // OSC 9;4 progress: a thin bar along the bottom edge. `state 2` is an

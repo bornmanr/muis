@@ -208,6 +208,85 @@ describe("muis chrome", () => {
     await shot("04b-tab-label");
   });
 
+  it("caps a long tab title at half the app width and keeps close visible", async () => {
+    const LONG = "An intentionally long chat title that must ellipsize inside the tab";
+    const rect = await driver.manage().window().getRect();
+    await driver.manage().window().setRect({ width: 760, height: rect.height });
+    // Rename through the same dblclick a user takes, but stub the native
+    // prompt so the driver is not blocked.
+    await (await tabs())[0].click();
+    await driver.executeScript((title) => {
+      const w = window;
+      w.__muisOrigPrompt = w.prompt;
+      w.prompt = () => title;
+      const tab = document.querySelector("#tabbar .tab.active");
+      tab.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
+    }, LONG);
+    await driver.wait(
+      () =>
+        driver.executeScript((title) => {
+          const tab = document.querySelector("#tabbar .tab.active");
+          return !!tab && (tab.getAttribute("title") || "").startsWith(title);
+        }, LONG),
+      3000,
+    );
+    const m = await driver.executeScript(() => {
+      const app = document.querySelector("#app").getBoundingClientRect();
+      const strip = document.querySelector("#tabbar .tab-scroll").getBoundingClientRect();
+      const tab = document.querySelector("#tabbar .tab.active");
+      const name = tab.querySelector(".t-name");
+      const close = tab.querySelector(".x");
+      const t = tab.getBoundingClientRect();
+      const n = name.getBoundingClientRect();
+      const c = close.getBoundingClientRect();
+      return {
+        appWidth: app.width,
+        stripWidth: strip.width,
+        tabWidth: t.width,
+        tabRight: t.right,
+        ellipsized: name.scrollWidth > name.clientWidth + 1,
+        nameRight: n.right,
+        closeLeft: c.left,
+        closeRight: c.right,
+        title: tab.getAttribute("title") || "",
+      };
+    });
+    assert.ok(m.tabWidth <= m.appWidth / 2 + 1, `tab ${m.tabWidth}px > half app ${m.appWidth}px`);
+    assert.ok(m.tabWidth <= m.stripWidth / 2 + 1, `tab ${m.tabWidth}px > half strip ${m.stripWidth}px`);
+    assert.ok(m.ellipsized, "the long label should ellipsize inside the tab");
+    // The close button sits after the label and stays inside the tab.
+    assert.ok(m.closeLeft >= m.nameRight - 1, "the label overlaps the close button");
+    assert.ok(m.closeRight <= m.tabRight + 1, "the close button overflows the tab");
+    assert.ok(m.title.startsWith("An intentionally long chat title"), "full title is in the tooltip");
+    await shot("04c-tab-width-cap-narrow");
+
+    // The same cap holds in a wide window, where the active tab grows to
+    // show more of the title but still stops at half the app width.
+    await driver.manage().window().setRect({ width: 1400, height: rect.height });
+    await driver.wait(
+      () => driver.executeScript(() => document.querySelector("#app").clientWidth > 1200),
+      3000,
+    );
+    const wide = await driver.executeScript(() => {
+      const app = document.querySelector("#app").getBoundingClientRect();
+      const tab = document.querySelector("#tabbar .tab.active");
+      const close = tab.querySelector(".x");
+      const t = tab.getBoundingClientRect();
+      const c = close.getBoundingClientRect();
+      return { appWidth: app.width, tabWidth: t.width, tabRight: t.right, closeRight: c.right };
+    });
+    assert.ok(wide.tabWidth <= wide.appWidth / 2 + 1, `wide tab ${wide.tabWidth}px > half app`);
+    assert.ok(wide.closeRight <= wide.tabRight + 1, "the close button overflows the wide tab");
+    await shot("04d-tab-width-cap-wide");
+    // Leave the page as the next test expects: original prompt, window size.
+    await driver.executeScript(() => {
+      const w = window;
+      if (w.__muisOrigPrompt) w.prompt = w.__muisOrigPrompt;
+      delete w.__muisOrigPrompt;
+    });
+    await driver.manage().window().setRect({ width: rect.width, height: rect.height });
+  });
+
   it("focuses titlebar search with ctrl+shift+f and searches", async () => {
     await driver
       .actions()
