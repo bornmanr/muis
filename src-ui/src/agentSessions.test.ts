@@ -3,6 +3,7 @@ import {
   agentCommandKind,
   agentKindOf,
   codexResume,
+  codexResumeLast,
   dirsCompatible,
   isOpencodeCommand,
   isOpencodeTitle,
@@ -287,6 +288,12 @@ describe("codex sessions", () => {
 
   it("builds the exact resume command", () => {
     expect(codexResume(id)).toBe(`codex resume ${id}`);
+    expect(codexResume(id, true)).toBe(`codex --no-daemon resume ${id}`);
+    expect(codexResumeLast()).toBe("codex resume --last");
+    expect(codexResumeLast(true)).toBe("codex --no-daemon resume --last");
+    // The standalone form still reads as a codex launch for the tab binding.
+    expect(agentCommandKind(codexResume(id, true))).toBe("codex");
+    expect(agentCommandKind(codexResumeLast(true))).toBe("codex");
   });
 
   it("recognizes codex and claude command lines, including Windows shims", () => {

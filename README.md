@@ -180,6 +180,17 @@ new or resumed thread before its first completed turn. Two tabs in the same
 folder are never given the same chat: saved ids are reserved, and when several
 unclaimed chats match, clicking the tab asks which one to resume.
 
+Codex 0.157+ runs every TUI through one shared `app-server` daemon per
+`CODEX_HOME`. That daemon inherits the environment of the tab that started it,
+so lifecycle hooks can report the right `thread-id` with the wrong
+`MUIS_TAB_ID`: several chats in one folder then reopen through the chat picker
+instead of their own tab. Settings → Agents → **Standalone Codex** is the
+opt-in fix. It adds `--no-daemon` to every `codex resume` line muis types, and
+writes a marked `daemon_auto_start = false` into Codex's own
+`~/.codex/config.toml` so a `codex` you start yourself is standalone too. Turn
+it off to restore the shared server (useful when Codex work should keep going
+after the terminal detaches); muis removes only the key it wrote.
+
 ### Rust host
 
 For machines that allow compiled binaries. Per-user Rust, GNU host, no MSVC:

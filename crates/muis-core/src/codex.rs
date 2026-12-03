@@ -15,11 +15,186 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use serde::Serialize;
+
 /// One resumable codex session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Session {
     pub id: String,
     pub directory: String,
+}
+
+/// Comment muis writes above the key it manages, so disabling standalone
+/// mode only removes what muis added.
+pub const STANDALONE_MARKER: &str = "# muis: standalone Codex mode";
+/// Codex's feature flag for the shared `app-server` daemon (0.157+).
+const STANDALONE_KEY: &str = "daemon_auto_start";
+/// The same key spelled as a dotted root key.
+const STANDALONE_DOTTED: &str = "features.daemon_auto_start";
+
+/// Result of applying [`edit_standalone`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum StandaloneEdit {
+    /// The config changed and must be written back.
+    Changed,
+    /// `daemon_auto_start = false` is already in effect.
+    AlreadyOn,
+    /// Nothing muis added was present; the default (shared server) applies.
+    AlreadyOff,
+    /// The user explicitly set `daemon_auto_start = true`; left untouched.
+    Conflict,
+    /// Test mode: the edit was computed but not written.
+    Skipped,
+}
+
+/// `$CODEX_HOME/config.toml` (`~/.codex/config.toml` by default).
+pub fn config_path() -> Option<PathBuf> {
+    home().map(|home| home.join("config.toml"))
+}
+
+/// Apply or remove muis's standalone-Codex key in `text`.
+///
+/// The key lives in Codex's own `[features]` table because it must cover
+/// codex launched by the user, not only the `codex resume` lines muis types.
+/// An explicit `daemon_auto_start = true` is reported as a conflict instead
+/// of being overwritten silently.
+pub fn edit_standalone(text: &str, enabled: bool) -> (String, StandaloneEdit) {
+    let crlf = text.contains("\r\n");
+    let lines: Vec<&str> = text.lines().collect();
+    if enabled {
+        edit_on(&lines, text, crlf)
+    } else {
+        edit_off(&lines, text, crlf)
+    }
+}
+
+/// Read, edit, and atomically write the Codex config.
+pub fn set_standalone(enabled: bool) -> Result<StandaloneEdit, String> {
+    let path = config_path().ok_or("no CODEX_HOME, HOME, or USERPROFILE")?;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let (next, edit) = edit_standalone(&text, enabled);
+    if edit != StandaloneEdit::Changed {
+        return Ok(edit);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+    }
+    let temp = path.with_extension("toml.muis-tmp");
+    fs::write(&temp, next).map_err(|e| format!("could not write {}: {e}", temp.display()))?;
+    fs::rename(&temp, &path).map_err(|e| format!("could not replace {}: {e}", path.display()))?;
+    Ok(edit)
+}
+
+fn edit_on(lines: &[&str], original: &str, crlf: bool) -> (String, StandaloneEdit) {
+    let mut section: Option<String> = None;
+    let mut features_at: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some(name) = header_of(line) {
+            section = Some(name.to_string());
+            if name == "features" {
+                features_at = Some(i);
+            }
+            continue;
+        }
+        let Some((key, value)) = key_value(line) else {
+            continue;
+        };
+        let in_features = section.as_deref() == Some("features");
+        let dotted = section.is_none() && key == STANDALONE_DOTTED;
+        if (in_features && key == STANDALONE_KEY) || dotted {
+            return if bare_value(value) == "false" {
+                (original.to_string(), StandaloneEdit::AlreadyOn)
+            } else {
+                (original.to_string(), StandaloneEdit::Conflict)
+            };
+        }
+    }
+    let mut out: Vec<String> = lines.iter().map(|line| line.to_string()).collect();
+    match features_at {
+        Some(i) => {
+            out.insert(i + 1, STANDALONE_MARKER.to_string());
+            out.insert(i + 2, format!("{STANDALONE_KEY} = false"));
+        }
+        None => {
+            if out.last().is_some_and(|line| !line.trim().is_empty()) {
+                out.push(String::new());
+            }
+            out.push("[features]".to_string());
+            out.push(STANDALONE_MARKER.to_string());
+            out.push(format!("{STANDALONE_KEY} = false"));
+        }
+    }
+    (rebuild(&out, crlf), StandaloneEdit::Changed)
+}
+
+fn edit_off(lines: &[&str], original: &str, crlf: bool) -> (String, StandaloneEdit) {
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut removed = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim() == STANDALONE_MARKER {
+            let key_follows = lines.get(i + 1).is_some_and(|next| {
+                key_value(next).is_some_and(|(key, value)| {
+                    key == STANDALONE_KEY && bare_value(value) == "false"
+                })
+            });
+            i += if key_follows { 2 } else { 1 };
+            removed = true;
+            continue;
+        }
+        out.push(line.to_string());
+        i += 1;
+    }
+    if removed {
+        (rebuild(&out, crlf), StandaloneEdit::Changed)
+    } else {
+        (original.to_string(), StandaloneEdit::AlreadyOff)
+    }
+}
+
+/// A TOML table header's name, without brackets.
+fn header_of(line: &str) -> Option<&str> {
+    let text = line.trim();
+    if text.starts_with('[') && text.ends_with(']') {
+        Some(text[1..text.len() - 1].trim())
+    } else {
+        None
+    }
+}
+
+/// A `key = value` line, ignoring comments and blank lines.
+fn key_value(line: &str) -> Option<(&str, &str)> {
+    let text = line.trim();
+    if text.is_empty() || text.starts_with('#') {
+        return None;
+    }
+    let (key, value) = text.split_once('=')?;
+    Some((key.trim(), value.trim()))
+}
+
+/// The value without an inline comment or surrounding quotes.
+fn bare_value(value: &str) -> &str {
+    value
+        .split('#')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+}
+
+fn rebuild(lines: &[String], crlf: bool) -> String {
+    let eol = if crlf { "\r\n" } else { "\n" };
+    let mut text = lines.join(eol);
+    text.push_str(eol);
+    text
 }
 
 /// `$CODEX_HOME`, or `~/.codex` (`%USERPROFILE%\.codex` on Windows).
@@ -178,5 +353,84 @@ mod tests {
             Some("01a120a6-e4a2-7440-ac83-f3bbbc58f4fa")
         );
         assert!(id_from_filename(Path::new("rollout-short.jsonl")).is_none());
+    }
+
+    #[test]
+    fn standalone_mode_writes_into_an_existing_features_table() {
+        let before = "model = \"gpt\"\n\n[features]\nweb_search = true\n\n[mcp_servers.muis]\ncommand = \"muis-mcp\"\n";
+        let (after, edit) = edit_standalone(before, true);
+        assert_eq!(edit, StandaloneEdit::Changed);
+        assert_eq!(
+            after,
+            "model = \"gpt\"\n\n[features]\n# muis: standalone Codex mode\ndaemon_auto_start = false\nweb_search = true\n\n[mcp_servers.muis]\ncommand = \"muis-mcp\"\n"
+        );
+        // Enabling again is a no-op, not a duplicate key.
+        assert_eq!(
+            edit_standalone(&after, true),
+            (after.clone(), StandaloneEdit::AlreadyOn)
+        );
+    }
+
+    #[test]
+    fn standalone_mode_appends_a_features_table_when_missing() {
+        let (after, edit) = edit_standalone("model = \"gpt\"\n", true);
+        assert_eq!(edit, StandaloneEdit::Changed);
+        assert_eq!(
+            after,
+            "model = \"gpt\"\n\n[features]\n# muis: standalone Codex mode\ndaemon_auto_start = false\n"
+        );
+    }
+
+    #[test]
+    fn standalone_mode_never_overrides_an_explicit_true() {
+        let before = "[features]\ndaemon_auto_start = true\n";
+        assert_eq!(
+            edit_standalone(before, true),
+            (before.to_string(), StandaloneEdit::Conflict)
+        );
+        let dotted = "features.daemon_auto_start = true\n";
+        assert_eq!(
+            edit_standalone(dotted, true),
+            (dotted.to_string(), StandaloneEdit::Conflict)
+        );
+    }
+
+    #[test]
+    fn standalone_mode_accepts_an_already_disabled_dotted_key() {
+        let before = "features.daemon_auto_start = false\n";
+        assert_eq!(
+            edit_standalone(before, true),
+            (before.to_string(), StandaloneEdit::AlreadyOn)
+        );
+    }
+
+    #[test]
+    fn disabling_removes_only_the_marked_key() {
+        let before = "model = \"gpt\"\n\n[features]\n# muis: standalone Codex mode\ndaemon_auto_start = false\nweb_search = true\n";
+        let (after, edit) = edit_standalone(before, false);
+        assert_eq!(edit, StandaloneEdit::Changed);
+        assert_eq!(after, "model = \"gpt\"\n\n[features]\nweb_search = true\n");
+        assert_eq!(
+            edit_standalone(&after, false),
+            (after.clone(), StandaloneEdit::AlreadyOff)
+        );
+    }
+
+    #[test]
+    fn disabling_leaves_a_users_own_daemon_key_alone() {
+        let before = "[features]\ndaemon_auto_start = false\n";
+        assert_eq!(
+            edit_standalone(before, false),
+            (before.to_string(), StandaloneEdit::AlreadyOff)
+        );
+    }
+
+    #[test]
+    fn standalone_edits_preserve_crlf_line_endings() {
+        let before = "model = \"gpt\"\r\n";
+        let (after, edit) = edit_standalone(before, true);
+        assert_eq!(edit, StandaloneEdit::Changed);
+        assert!(after.contains("\r\n[features]\r\n# muis: standalone Codex mode\r\n"));
+        assert!(!after.replace("\r\n", "").contains('\n'));
     }
 }

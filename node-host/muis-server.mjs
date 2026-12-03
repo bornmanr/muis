@@ -28,6 +28,7 @@ import nodePty from "node-pty";
 import { WebSocketServer } from "ws";
 
 import { openBrowser } from "./open.mjs";
+import { setStandalone } from "./codex.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const IS_WIN = process.platform === "win32";
@@ -860,6 +861,10 @@ async function rpc(method, args, state) {
       return codexHelperCommand(["--muis-notify", "--body", "done"]);
     case "codex_hook_setup":
       return setupCodexHook();
+    case "codex_standalone_set": {
+      if (state.testmode) return { path: path.join(codexHome(), "config.toml"), edit: "skipped" };
+      return setStandalone(codexHome(), Boolean(args?.enabled));
+    }
     case "codex_hook_check": {
       if (!state.socketName) return { ok: false, code: null, stderr: "the host socket is not ready" };
       const result = await runTool(

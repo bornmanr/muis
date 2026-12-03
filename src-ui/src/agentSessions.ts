@@ -394,13 +394,13 @@ export function opencodeResume(id: string): string {
 }
 
 /** The command that resumes one exact codex session. */
-export function codexResume(id: string): string {
-  return `codex resume ${id}`;
+export function codexResume(id: string, standalone = false): string {
+  return standalone ? `codex --no-daemon resume ${id}` : `codex resume ${id}`;
 }
 
 /** The fallback when the tab has no latched id yet. */
-export function codexResumeLast(): string {
-  return "codex resume --last";
+export function codexResumeLast(standalone = false): string {
+  return standalone ? "codex --no-daemon resume --last" : "codex resume --last";
 }
 
 /**

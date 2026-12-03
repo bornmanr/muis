@@ -162,6 +162,18 @@ test("lists codex rollouts for resume", async () => {
   assert.equal(sessions[0].directory, "/home/user/project");
 });
 
+test("standalone Codex mode never edits the config in test mode", async () => {
+  const { status, body } = await http(
+    "POST",
+    `/rpc/codex_standalone_set?t=${token}`,
+    JSON.stringify({ enabled: true }),
+  );
+  assert.equal(status, 200);
+  const result = JSON.parse(body);
+  assert.equal(result.edit, "skipped");
+  assert.ok(!fs.existsSync(path.join(home, "codex", "config.toml")));
+});
+
 test("test mode persists nothing", async () => {
   const saved = await http(
     "POST",
