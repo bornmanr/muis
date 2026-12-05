@@ -343,6 +343,22 @@ every non-archive doc was merely referenced within 7 days.
 - Show every attached item, redact secrets before sending, and keep the
   conversation local.
 
+### Logs (local only)
+
+Snor writes diagnostics to `<state>/logs/snor.log` and uploads nothing:
+no telemetry, no network. It records metadata only — model file name,
+engine arguments and timings, HTTP status and error bodies, plan steps and
+their outcome. Prompt text, answers and scrollback are never written, so
+the log cannot leak a conversation. The engine's stderr is held in memory
+and written only when the child fails.
+
+The file is `0600`, capped at 512 KiB with one rotation; `snor.json` is
+`0600` as well. It is not encrypted: the account can read it, and so can
+any process running as the user. That is also why logs carry no content —
+encryption with an on-disk key would not hide it from a same-UID agent,
+while not writing it does. Full-disk encryption covers the stolen-disk
+case; deleting the files clears everything.
+
 ### Scope
 
 v1 ships curated providers and the commands above: no free-form

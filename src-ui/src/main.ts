@@ -2961,12 +2961,23 @@ async function reportSnorPlan(turn: SnorTurn): Promise<void> {
   }
 }
 
+/** Local-only diagnostics: verb, target and outcome, never the sent text. */
+function logSnorStep(step: SnorStep, outcome: string): void {
+  if (!IN_TAURI) return;
+  void invoke("snor_action_log", {
+    step: describeSnorStep(step),
+    outcome: outcome.split("\n")[0].slice(0, 200),
+  }).catch(() => {});
+}
+
 async function runSnorPlan(turn: SnorTurn): Promise<void> {
   if (!turn.steps?.length || turn.planState) return;
   const results: string[] = [];
   try {
     for (const step of turn.steps) {
-      results.push(await applySnorStep(step));
+      const result = await applySnorStep(step);
+      logSnorStep(step, result);
+      results.push(result);
       turn.stepResults = [...results];
       renderSnor();
     }
@@ -2976,6 +2987,8 @@ async function runSnorPlan(turn: SnorTurn): Promise<void> {
     scheduleSnorSave();
     await reportSnorPlan(turn);
   } catch (e) {
+    const failed = turn.steps[turn.stepResults?.length ?? 0];
+    if (failed) logSnorStep(failed, `refused: ${String(e)}`);
     turn.planState = "failed";
     turn.planNote = String(e);
     renderSnor();
