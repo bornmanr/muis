@@ -10,7 +10,7 @@
   "app": {
     "windows": [
       {
-        "title": "muis",
+        "title": "muis — a Veldmuis product",
         "width": 1100,
         "height": 700,
         "decorations": false
