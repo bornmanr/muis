@@ -168,6 +168,9 @@ body{
 /* Unseen waits blink; once looked at the chip stays lit until the agent
    resumes or the tab closes. */
 .t-state.unseen{animation:pulse 1s infinite}
+/* Green means "finished — the answer waits for you". A running agent is
+   activity, not an answer, so it reads blue like progress instead. */
+.t-state.working{background:var(--accent); color:#0b2231}
 /* `blocked` is the only state that asks something of the user, so it reads
    red instead of the completion green. */
 .t-state.blocked{background:var(--red); color:#fff}

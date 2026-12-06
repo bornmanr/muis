@@ -2138,7 +2138,10 @@ function loadTabMeta(el: HTMLElement, tab: Tab): void {
 }
 
 function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
-  const done = isTabDone(tab.id);
+  const agentState = agentStates.stateOf(tab.id, Date.now());
+  // A running agent is not a completion. Keep the green "needs you" tint for
+  // tabs that actually wait on the user; a working tab reads blue instead.
+  const done = isTabDone(tab.id) && agentState !== "working";
   const d = el("div", "tab" + (selected ? " active" : "") + (done ? " done" : ""));
   d.dataset.i = String(ws.tabs.findIndex((t) => t.id === tab.id));
   const label = tabLabel(tab);
@@ -2159,7 +2162,6 @@ function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
   //
   // The agent's own report wins over the completion heuristic: it can say
   // *why* the tab is waiting (blocked vs finished), which output never can.
-  const agentState = agentStates.stateOf(tab.id, Date.now());
   const dead = activity.exited.has(tab.id);
   const parked = parkedTabs.has(tab.id);
   const attention = tabAttention(tab.id);
@@ -2175,9 +2177,11 @@ function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
         ? " parked"
         : agentState === "blocked"
           ? " blocked"
-          : attention === "unseen"
-            ? " unseen"
-            : "");
+          : agentState === "working"
+            ? " working"
+            : attention === "unseen"
+              ? " unseen"
+              : "");
     d.append(el("span", cls, chip));
   }
   const agentText = agentLabel(agentStates.get(tab.id));
