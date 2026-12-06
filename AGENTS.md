@@ -5,6 +5,10 @@
 - muis is a Rust/Tauri 2 terminal with a TypeScript/xterm.js frontend.
 - Keep one `muis-worker` process per session; do not move PTY ownership
   into the UI process.
+- `muis-ctl` (daemon control) and `muis-mcp` (agent) are the control surface;
+  PTYs stay owned by `muis-worker`.
+- The browser pane is one shared dock/frame: state is shared across sessions and
+  per-session pages are unresolved, so do not assume session isolation.
 - Match the Breeze design target in `docs/target-mockup.png` (build
   history in `docs/archive/build-progress.md`). `design/mock.html` is
   superseded.
@@ -24,6 +28,15 @@
 - Native focus shortcut: Ctrl+Shift+F12 focuses the active terminal.
 - When changing terminal visibility or navigation, keep the regression
   check that exactly one terminal surface is visible across sessions/tabs.
+
+## Release
+
+- `auto-release` proposes a version PR at 12:00 SAST. Merging it is the release
+  trigger: once main CI is green, `tag-release` runs `release` for `v<next>`,
+  which builds, signs and publishes the tarball, and Veldmuis's release watch
+  then proposes its own pin bump.
+- Pushing a `v*` tag on `main` is authorized. Merging PRs, approvals, repo
+  settings and publishing elsewhere are not.
 
 ## Git and review
 
