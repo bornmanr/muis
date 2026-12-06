@@ -11,6 +11,7 @@
     "muis-server.mjs",
     "open.mjs",
     "native.mjs",
+    "codex.mjs",
     "dist",
     "opencode-plugin",
     "muis.png"

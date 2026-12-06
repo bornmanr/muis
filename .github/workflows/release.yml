@@ -66,11 +66,20 @@ jobs:
         working-directory: src-ui
       - run: npm run build
         working-directory: src-ui
+      - run: sudo apt-get update && sudo apt-get install -y build-essential
       - name: Stamp the release version
         working-directory: node-host
         env:
           VERSION: ${{ needs.version.outputs.version }}
         run: npm version "${VERSION}" --no-git-tag-version --allow-same-version
+      # Install and start the exact artifact that is about to be published, so
+      # a missing runtime module fails the release instead of the install.
+      - name: Pack, install, and start the published artifact
+        working-directory: node-host
+        run: |
+          set -euo pipefail
+          tarball=$(npm pack --silent)
+          node scripts/smoke.mjs "${tarball}"
       - name: Check for an npm token
         id: token
         env:
