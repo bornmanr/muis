@@ -1,4 +1,4 @@
-// muis-plugin v10
+// muis-plugin v11
 // muis opencode server plugin: notify muis when a turn finishes or when
 // opencode pauses for input, so the tab gets the waiting mark + toast, and
 // report the exact session id as a fallback when the TUI plugin is
@@ -15,8 +15,13 @@
 // Each event also becomes a lifecycle report (`muis-agent report`), which is
 // what drives the tab's real state: `working` while a turn runs, `blocked`
 // when opencode is waiting on a permission or a form, `done` when the turn
-// ends. Notifications still drive toasts; the state report is what lets the
-// chrome say *why* a tab is waiting instead of only that it finished.
+// ends, `idle` when the user cancels it. The state follows the execution
+// lifecycle, not only user prompts: a queued or auto-continued turn also
+// reports `working`, so the tab cannot keep claiming the previous turn is
+// done. Only a reply carries `--resumed`, which is what clears a needs-you
+// mark; background executions must not. Notifications still drive toasts; the
+// state report is what lets the chrome say *why* a tab is waiting instead of
+// only that it finished.
 //
 // Every report carries the opencode session id. The server plugin runs in
 // the shared `opencode serve` process, so `MUIS_TAB_ID` there belongs to
@@ -51,8 +56,10 @@ export const SESSION_EVENTS = [
   "session.created",
   "session.renamed",
   "session.idle",
+  "session.execution.started",
   "session.execution.succeeded",
   "session.execution.failed",
+  "session.execution.interrupted",
   "form.created",
   "form.replied",
   "permission.asked",
@@ -271,6 +278,9 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
   // Last lifecycle state sent per session, so a session that emits the same
   // event twice does not re-fire a report.
   const lastState = new Map();
+  // Last model seen per session. Execution events carry only the id, so the
+  // label from the last event that knew the model is kept for the tooltip.
+  const lastModel = new Map();
 
   // Server-side navigation is invisible to plugins, so the prompt hook only
   // catches turns. The TUI plugin is the exact source for /resume.
@@ -306,16 +316,22 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
 
   /**
    * Report the session's lifecycle state. Subagents are skipped: their state
-   * must not override the tab's own chat. Repeats are dropped per session.
+   * must not override the tab's own chat. Repeats are dropped per session,
+   * except a `resumed` report: the user picked the work back up, and muis
+   * must hear that even when the state value did not change.
    */
-  const state = (value, id, data) => {
+  const state = (value, id, data, resumed = false) => {
     if (typeof id !== "string" || !id.startsWith("ses_")) return;
     if (sessions.get(id)?.parentID) return;
-    if (lastState.get(id) === value) return;
+    if (!resumed && lastState.get(id) === value) return;
     lastState.set(id, value);
     const args = ["report", value, "--agent", "opencode"];
-    const model = modelOf(data);
-    if (model) args.push("--model", model);
+    const model = modelOf(data) || lastModel.get(id) || "";
+    if (model) {
+      lastModel.set(id, model);
+      args.push("--model", model);
+    }
+    if (resumed) args.push("--resumed");
     args.push("--session", id);
     reportState(args);
   };
@@ -368,7 +384,7 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
       if (REPLY_EVENTS.includes(type)) {
         const id = data.sessionID;
         if (typeof id === "string") {
-          state("working", id, data);
+          state("working", id, data, true);
           notify(["--running", "--session", id]);
         }
         return;
@@ -376,6 +392,23 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
 
       const id = data.sessionID;
       if (typeof id !== "string") return;
+
+      // A new execution is a turn running again. This is the authoritative
+      // "working" signal: prompts can start one without the prompt hook
+      // (queued follow-ups, auto-continue), and a long turn must not keep
+      // showing the previous turn's state. It is not a user resume, so muis
+      // keeps any needs-you mark until an actual reply clears it.
+      if (type === "session.execution.started") {
+        state("working", id, data);
+        return;
+      }
+
+      // A cancelled turn ends without completion. Settle the state; the user
+      // who interrupted it does not need a toast.
+      if (type === "session.execution.interrupted") {
+        state("idle", id, data);
+        return;
+      }
 
       if (type === "todo.updated") {
         const todos = Array.isArray(data.todos) ? data.todos : [];
@@ -422,7 +455,7 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
      */
     prompt(sessionID) {
       report(sessionID);
-      state("working", sessionID, {});
+      state("working", sessionID, {}, true);
       notify(["--running", "--session", sessionID]);
     },
   };

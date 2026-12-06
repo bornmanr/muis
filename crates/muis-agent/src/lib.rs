@@ -17,7 +17,7 @@
 //!        muis-agent clear [--tab ID] [--socket NAME]
 //!        muis-agent open <URL> [--session ses_ID] [--tab ID] [--socket NAME]
 //!        muis-agent report <working|blocked|done|idle> [--agent NAME]
-//!                   [--model NAME] [--session ses_ID] [--tab ID]
+//!                   [--model NAME] [--session ses_ID] [--tab ID] [--resumed]
 //! ```
 
 use muis_core::notify::{
@@ -30,13 +30,16 @@ usage: muis-agent session <ID> [--dir DIR] [--todo-done N] [--todo-total N]
        muis-agent clear [--tab ID] [--socket NAME]
        muis-agent open <URL> [--session ses_ID] [--tab ID] [--socket NAME]
        muis-agent report <working|blocked|done|idle> [--agent NAME]
-                  [--model NAME] [--session ses_ID] [--tab ID] [--socket NAME]
+                  [--model NAME] [--session ses_ID] [--tab ID] [--resumed]
+                  [--socket NAME]
        muis-agent view <PATH> [--tab ID] [--socket NAME]
 
 session/clear report the agent session currently open in a muis tab, so the
 tab can resume exactly that session after a restart. open shows an http(s)
 URL in muis's browser pane next to the terminal. report says what the agent
-is doing right now; `blocked` is what puts a tab in the needs-you queue.
+is doing right now; `blocked` is what puts a tab in the needs-you queue, and
+--resumed marks a report as the user resuming work (the only kind of
+`working` report that clears a needs-you mark).
 Defaults for --socket and --tab come from the MUIS_SOCKET and MUIS_TAB_ID
 environment variables.";
 
@@ -64,6 +67,7 @@ struct Cli {
     session: Option<String>,
     todo_done: Option<u32>,
     todo_total: Option<u32>,
+    resumed: bool,
 }
 
 fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
@@ -82,6 +86,7 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
             "--session" => cli.session = Some(value()?),
             "--agent" => agent = Some(value()?),
             "--model" => model = Some(value()?),
+            "--resumed" => cli.resumed = true,
             "--todo-done" => {
                 cli.todo_done = Some(value()?.parse().map_err(|_| "todo-done needs a number")?)
             }
@@ -175,6 +180,9 @@ fn parse_args(args: impl Iterator<Item = String>) -> Result<Cli, String> {
     if saw_agent && !command_allows_agent {
         return Err("--agent/--model are only valid with report".to_string());
     }
+    if cli.resumed && !command_allows_agent {
+        return Err("--resumed is only valid with report".to_string());
+    }
     if saw_todos && !matches!(cli.command, Some(Command::Session(_))) {
         return Err("todo progress is only valid with session".to_string());
     }
@@ -251,6 +259,7 @@ pub fn run_with(args: impl IntoIterator<Item = String>) -> i32 {
                 eprintln!("muis-agent: unknown state: {state}");
                 return 2;
             };
+            let req = if cli.resumed { req.resumed() } else { req };
             notify::send_agent_state(&socket, &req)
         }
         None => return 2,
@@ -299,6 +308,7 @@ mod tests {
                 session: None,
                 todo_done: None,
                 todo_total: None,
+                resumed: false,
             }
         );
     }
@@ -402,6 +412,23 @@ mod tests {
                 model: None,
             })
         );
+        assert!(!bare.resumed);
+
+        // Only a user resume carries the flag that clears a needs-you mark.
+        let resumed = parse_args(args(&[
+            "report",
+            "working",
+            "--session",
+            "ses_abc",
+            "--resumed",
+        ]))
+        .unwrap();
+        assert!(resumed.resumed);
+        assert!(
+            parse_args(args(&["report", "working", "--resumed"]))
+                .unwrap()
+                .resumed
+        );
     }
 
     #[test]
@@ -414,6 +441,8 @@ mod tests {
         // Labels belong to report, not to the other commands.
         assert!(parse_args(args(&["session", "ses_a", "--agent", "x"])).is_err());
         assert!(parse_args(args(&["clear", "--model", "x"])).is_err());
+        assert!(parse_args(args(&["session", "ses_a", "--resumed"])).is_err());
+        assert!(parse_args(args(&["clear", "--resumed"])).is_err());
     }
 
     #[test]

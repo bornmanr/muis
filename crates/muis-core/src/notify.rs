@@ -237,6 +237,10 @@ pub struct AgentStateRequest {
     /// Model id when the agent exposes one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    /// The user picked the work back up. Only a resume clears a needs-you
+    /// mark: a background execution also reports `working` and must not.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub resumed: bool,
 }
 
 impl AgentStateRequest {
@@ -259,8 +263,19 @@ impl AgentStateRequest {
             session,
             agent: clean_label(agent),
             model: clean_label(model),
+            resumed: false,
         })
     }
+
+    /// Mark this report as the user resuming the work.
+    pub fn resumed(mut self) -> Self {
+        self.resumed = true;
+        self
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Ask the terminal to render a local file in its viewer pane. The path is
@@ -686,10 +701,40 @@ mod tests {
 
         // Only the state is required; routing and labels are optional.
         let bare = AgentStateRequest::new("done", None, None, None, None).unwrap();
+        assert!(!bare.resumed);
         assert_eq!(
             decode_client(r#"{"kind":"agent-state","state":"done"}"#),
             Some(ClientRequest::AgentState(bare))
         );
+    }
+
+    #[test]
+    fn a_resumed_report_survives_the_wire() {
+        // A plain working report and a user-resumed one are different
+        // signals: only the latter may clear a needs-you mark.
+        let plain = AgentStateRequest::new(
+            "working",
+            None,
+            Some("ses_a".into()),
+            Some("opencode".into()),
+            None,
+        )
+        .unwrap();
+        let resumed = plain.clone().resumed();
+        assert!(resumed.resumed);
+        let json = serde_json::to_string(&resumed).unwrap();
+        assert!(json.contains("\"resumed\":true"));
+        assert_eq!(
+            decode_client(&json),
+            Some(ClientRequest::AgentState(resumed))
+        );
+        // Older callers omit the field and mean "not a resume".
+        let decoded = decode_client(&serde_json::to_string(&plain).unwrap()).unwrap();
+        let ClientRequest::AgentState(decoded) = decoded else {
+            panic!("expected an agent-state request");
+        };
+        assert!(!decoded.resumed);
+        assert!(!serde_json::to_string(&plain).unwrap().contains("resumed"));
     }
 
     #[test]

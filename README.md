@@ -377,11 +377,14 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
   metadata log lives in `~/.local/share/muis/logs/snor.log` (no prompt
   text, never uploaded). See `docs/snor-plan.md`.
 - Agent state: `muis-agent report <working|blocked|done|idle> [--agent NAME]
-  [--model NAME] [--session ses_ID]` tells the tab what the agent is doing.
-  `blocked` is the state that cannot be inferred from output — it puts the
-  tab's chip in "needs you" instead of "waiting". A hookless agent emits the
-  same state with `OSC 777;muis-state;<state>`. muis installs the report
-  calls in its opencode plugin; Claude/Codex hooks call the CLI directly.
+  [--model NAME] [--session ses_ID] [--resumed]` tells the tab what the agent
+  is doing. `blocked` is the state that cannot be inferred from output — it
+  puts the tab's chip in "needs you" instead of "waiting". A hookless agent
+  emits the same state with `OSC 777;muis-state;<state>`. `--resumed` marks a
+  `working` report as the user picking the work back up, which is what clears
+  a needs-you mark; a background execution reports `working` without it and
+  leaves the mark alone. muis installs the report calls in its opencode
+  plugin; Claude/Codex hooks call the CLI directly.
 - Progress: `OSC 9;4;<state>;<percent>` (Windows Terminal / WezTerm / kitty)
   draws a thin bar on the tab: 0 clears, 1 normal, 2 error, 3 indeterminate.
 - Browser pane: Ctrl+Shift+B (or the split-window button next to the

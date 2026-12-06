@@ -332,6 +332,8 @@ interface CliAgentState {
   session?: string | null;
   agent?: string | null;
   model?: string | null;
+  /** The user picked the work back up; clears a needs-you mark. */
+  resumed?: boolean;
 }
 
 /** Tabs whose restore launch already ran this session. */
@@ -1303,8 +1305,9 @@ function observeOsc(sessionId: string, tab: Tab, data: Uint8Array): void {
       }
       changed = true;
     } else if (ev.type === "agent-state") {
-      // OSC 777 fallback for agents that cannot run `muis-agent`.
-      if (isAgentState(ev.state) && applyAgentState(tabNow, ev.state, null, null, null)) {
+      // OSC 777 fallback for agents that cannot run `muis-agent`. It has no
+      // separate reply channel, so `working` is the agent resuming.
+      if (isAgentState(ev.state) && applyAgentState(tabNow, ev.state, null, null, null, true)) {
         changed = true;
       }
     } else if (ev.type === "notify") {
@@ -5101,15 +5104,23 @@ function clearAgentSession(tabId: string): void {
 
 /**
  * A `muis-agent report`: the agent says what it is doing. This is the only
- * source of `blocked` — a state no amount of output inspection can infer —
- * and `working` clears a waiting mark, because the agent picked the work
- * back up without the user typing.
+ * source of `blocked` — a state no amount of output inspection can infer.
+ * A `working` report always updates the state, but only a resume clears the
+ * waiting mark: opencode also starts background executions, and those must
+ * not make a tab stop needing the user.
  */
 function handleAgentState(report: CliAgentState): void {
   if (!isAgentState(report.state)) return;
   const tab = tabForReport(store.workspaces, report.tab_id, report.session);
   if (!tab) return;
-  applyAgentState(tab, report.state, report.agent ?? null, report.model ?? null, report.session ?? null);
+  applyAgentState(
+    tab,
+    report.state,
+    report.agent ?? null,
+    report.model ?? null,
+    report.session ?? null,
+    report.resumed === true,
+  );
   reportDebugStage("agent-state", { tab: tab.id, state: report.state });
   renderTabs();
   renderSessions();
@@ -5120,7 +5131,9 @@ function handleAgentState(report: CliAgentState): void {
 /**
  * Record one report against a tab. Returns true when the chrome changed.
  * Split out from the event handler so the OSC 777 fallback takes the same
- * path as the CLI hook.
+ * path as the CLI hook. `resumed` says the user picked the work back up
+ * (rather than the agent starting background work): only that clears a
+ * waiting mark.
  */
 function applyAgentState(
   tab: Tab,
@@ -5128,10 +5141,16 @@ function applyAgentState(
   agent: string | null,
   model: string | null,
   session: string | null,
+  resumed: boolean,
 ): boolean {
+  // A background execution must not erase a pending approval: no new work
+  // starts until the user answers, so blocked is still the truth.
+  if (state === "working" && !resumed && agentStates.stateOf(tab.id, Date.now()) === "blocked") {
+    return false;
+  }
   agentStates.report(tab.id, { state, agent, model, session, at: Date.now() });
   if (state === "working") {
-    if (!doneTabs.has(tab.id)) return false;
+    if (!resumed || !doneTabs.has(tab.id)) return false;
     doneTabs.clear(tab.id);
     reportDebugStage("attention-cleared", { tab: tab.id, reason: "agent-working" });
     return true;
