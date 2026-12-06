@@ -15,6 +15,7 @@ import plugin, {
   quoteForCmd,
   runHelper,
   SESSION_EVENTS,
+  WORKING_BEAT_MS,
 } from "../../crates/muis-shell/opencode-plugin/muis.js";
 
 /** Build a plugin instance that records each helper call as a string. */
@@ -47,11 +48,13 @@ test("default export is a V2 definition opencode can load", () => {
   assert.deepEqual(SESSION_EVENTS, [
     "session.created",
     "session.renamed",
+    "session.deleted",
     "session.idle",
     "session.execution.started",
     "session.execution.succeeded",
     "session.execution.failed",
     "session.execution.interrupted",
+    "session.step.started",
     "form.created",
     "form.replied",
     "permission.asked",
@@ -234,11 +237,60 @@ test("an execution start reports working without clearing the mark", () => {
     "state report working --agent opencode --session ses_bg",
   ]);
   assert.doesNotMatch(calls[0], /--resumed/);
+  plugin.dispose();
 });
 
-test("an interrupted turn settles to idle without a toast", () => {
+test("a running turn heartbeats so a long silent step stays working", (t) => {
+  // muis expires an unreported working state after 90s. A turn that streams
+  // nothing for minutes (a long model step) must keep reporting, or the tab
+  // loses its only honest status.
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { plugin, calls } = harness();
+  plugin.event(created("ses_long", { title: "Long turn" }));
+  calls.length = 0;
+  plugin.event({ type: "session.execution.started", data: { sessionID: "ses_long" } });
+  assert.deepEqual(calls, ["state report working --agent opencode --session ses_long"]);
+
+  t.mock.timers.tick(WORKING_BEAT_MS);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1], /^state report working --agent opencode --session ses_long$/);
+
+  // The turn ended: no more beats may resurrect `working`.
+  plugin.event({ type: "session.execution.succeeded", data: { sessionID: "ses_long" } });
+  const afterEnd = calls.length;
+  t.mock.timers.tick(WORKING_BEAT_MS * 4);
+  assert.equal(calls.length, afterEnd);
+});
+
+test("a pending approval pauses the heartbeat until the reply", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { plugin, calls } = harness();
+  plugin.event(created("ses_pause", { title: "Pause" }));
+  plugin.event({ type: "session.execution.started", data: { sessionID: "ses_pause" } });
+  calls.length = 0;
+  plugin.event({
+    type: "permission.asked",
+    data: { sessionID: "ses_pause", action: "bash" },
+  });
+  const afterBlocked = calls.length;
+  t.mock.timers.tick(WORKING_BEAT_MS * 3);
+  assert.equal(calls.length, afterBlocked, "blocked must not be overwritten by a beat");
+
+  plugin.event({ type: "permission.replied", data: { sessionID: "ses_pause" } });
+  t.mock.timers.tick(WORKING_BEAT_MS);
+  assert.match(
+    calls.at(-1),
+    /^state report working --agent opencode --session ses_pause$/,
+    "the reply restarts the beat",
+  );
+  plugin.dispose();
+});
+
+test("an interrupted turn settles to idle without a toast", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
   const { plugin, calls } = harness();
   plugin.event(created("ses_cancel", { title: "Ships" }));
+  plugin.event({ type: "session.execution.started", data: { sessionID: "ses_cancel" } });
   calls.length = 0;
   plugin.event({
     type: "session.execution.interrupted",
@@ -247,6 +299,8 @@ test("an interrupted turn settles to idle without a toast", () => {
   assert.deepEqual(calls, [
     "state report idle --agent opencode --session ses_cancel",
   ]);
+  t.mock.timers.tick(WORKING_BEAT_MS * 3);
+  assert.equal(calls.length, 1, "an ended turn must not keep beating");
 });
 
 test("a completion after a reply still raises an alert", () => {
@@ -369,6 +423,7 @@ test("alert contract: every alert is session-routed and every reply clears", () 
       c.state ?? /^state report (blocked|done) --agent opencode --session ses_c$/,
       `${c.name}: unexpected state report ${states[0]}`,
     );
+    plugin.dispose();
   }
 
   // Every case must be subscribed, or opencode would never deliver it.

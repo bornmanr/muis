@@ -52,14 +52,24 @@ import { spawn } from "node:child_process";
 /** Events that mean the user answered and the agent is working again. */
 const REPLY_EVENTS = ["permission.replied", "permission.rejected", "form.replied"];
 
+/**
+ * How often an active execution re-reports `working`. muis expires an
+ * unreported working state after 90s so a crashed agent cannot look busy
+ * forever; a real turn must outlive that clock, including a long silent
+ * model step with no output to feed the terminal.
+ */
+export const WORKING_BEAT_MS = 40_000;
+
 export const SESSION_EVENTS = [
   "session.created",
   "session.renamed",
+  "session.deleted",
   "session.idle",
   "session.execution.started",
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
+  "session.step.started",
   "form.created",
   "form.replied",
   "permission.asked",
@@ -281,6 +291,10 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
   // Last model seen per session. Execution events carry only the id, so the
   // label from the last event that knew the model is kept for the tooltip.
   const lastModel = new Map();
+  // Sessions with a running execution, and the timer that re-reports
+  // `working` while it runs. The beat is what makes a long turn stay honest:
+  // the UI's 90s expiry is a crash backstop, not a turn length limit.
+  const beats = new Map();
 
   // Server-side navigation is invisible to plugins, so the prompt hook only
   // catches turns. The TUI plugin is the exact source for /resume.
@@ -317,13 +331,13 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
   /**
    * Report the session's lifecycle state. Subagents are skipped: their state
    * must not override the tab's own chat. Repeats are dropped per session,
-   * except a `resumed` report: the user picked the work back up, and muis
-   * must hear that even when the state value did not change.
+   * except a `resumed` report (the user picked the work back up) or a
+   * heartbeat (the turn is still running), which must always be delivered.
    */
-  const state = (value, id, data, resumed = false) => {
+  const state = (value, id, data, resumed = false, heartbeat = false) => {
     if (typeof id !== "string" || !id.startsWith("ses_")) return;
     if (sessions.get(id)?.parentID) return;
-    if (!resumed && lastState.get(id) === value) return;
+    if (!resumed && !heartbeat && lastState.get(id) === value) return;
     lastState.set(id, value);
     const args = ["report", value, "--agent", "opencode"];
     const model = modelOf(data) || lastModel.get(id) || "";
@@ -336,16 +350,53 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
     reportState(args);
   };
 
+  const stopBeat = (id) => {
+    const timer = beats.get(id);
+    if (timer !== undefined) clearInterval(timer);
+    beats.delete(id);
+  };
+
+  /** Keep `working` fresh for as long as the session is executing. */
+  const startBeat = (id) => {
+    stopBeat(id);
+    const timer = setInterval(
+      () => state("working", id, {}, false, true),
+      WORKING_BEAT_MS,
+    );
+    timer.unref?.();
+    beats.set(id, timer);
+  };
+
   return {
+    /** Stop every timer so a reloaded plugin leaves nothing running. */
+    dispose() {
+      for (const id of [...beats.keys()]) stopBeat(id);
+    },
+
     /** One event from the opencode event stream. */
     event(event) {
       const type = event?.type;
       if (!SESSION_EVENTS.includes(type)) return;
       const data = event.data ?? {};
 
+      // A deleted session must not keep a heartbeat alive: after this there
+      // is no tab to keep working, and the timer would outlive the chat.
+      if (type === "session.deleted") {
+        const id = data.sessionID;
+        if (typeof id !== "string") return;
+        stopBeat(id);
+        sessions.delete(id);
+        lastState.delete(id);
+        lastModel.delete(id);
+        return;
+      }
+
       if (type === "permission.asked") {
         const id = data.sessionID;
         if (typeof id !== "string") return;
+        // The turn is paused, not progressing: no heartbeat may overwrite
+        // the blocked state while the user decides.
+        stopBeat(id);
         state("blocked", id, data);
         const where = describe(id, event);
         const what = permissionOf(data);
@@ -365,6 +416,7 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
         const form = data.form ?? {};
         const id = form.sessionID;
         if (typeof id !== "string") return;
+        stopBeat(id);
         state("blocked", id, data);
         const where = describe(id, event);
         const what = typeof form.title === "string" ? form.title.trim() : "";
@@ -380,11 +432,13 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
         return;
       }
 
-      // The user answered: the tab is no longer waiting on them.
+      // The user answered: the tab is no longer waiting on them, and the
+      // paused execution carries on.
       if (REPLY_EVENTS.includes(type)) {
         const id = data.sessionID;
         if (typeof id === "string") {
           state("working", id, data, true);
+          startBeat(id);
           notify(["--running", "--session", id]);
         }
         return;
@@ -400,12 +454,22 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
       // keeps any needs-you mark until an actual reply clears it.
       if (type === "session.execution.started") {
         state("working", id, data);
+        startBeat(id);
+        return;
+      }
+
+      // A step is also proof of life: it restarts the beat after a plugin
+      // reload dropped the execution start, and refreshes the model label.
+      if (type === "session.step.started") {
+        state("working", id, data);
+        startBeat(id);
         return;
       }
 
       // A cancelled turn ends without completion. Settle the state; the user
       // who interrupted it does not need a toast.
       if (type === "session.execution.interrupted") {
+        stopBeat(id);
         state("idle", id, data);
         return;
       }
@@ -437,6 +501,7 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
       // A turn ended. opencode 2.3 reports execution events; older builds
       // still send session.idle. A failed turn gets its own wording so the
       // notification does not claim work succeeded.
+      stopBeat(id);
       state("done", id, data);
       const where = describe(id, event);
       const failed = type === "session.execution.failed";
@@ -485,6 +550,9 @@ export default {
     }
     const controller = new AbortController();
     void consume(ctx.event.subscribe({ types: SESSION_EVENTS, signal: controller.signal }), plugin);
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      plugin.dispose();
+    };
   },
 };
