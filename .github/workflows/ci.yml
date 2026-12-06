@@ -137,6 +137,33 @@ jobs:
       - run: npm test
         working-directory: node-host
 
+  # Unit tests import the checkout, so they cannot see a runtime module missing
+  # from the npm `files` allowlist. Pack the real tarball, install it into a
+  # throwaway prefix and start it, which is what a user gets from npm.
+  npm-package:
+    needs: build-ui
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: node-host/package-lock.json
+      - uses: actions/download-artifact@v6
+        with:
+          name: ui-dist
+          path: src-ui/dist
+      - run: sudo apt-get update && sudo apt-get install -y build-essential
+      - run: npm ci
+        working-directory: node-host
+      - name: Pack, install, and start the published artifact
+        working-directory: node-host
+        run: |
+          set -euo pipefail
+          tarball=$(npm pack --silent)
+          node scripts/smoke.mjs "${tarball}"
+
   # Windows is a first-class target for the Node host and browser UI. Run the
   # real ConPTY/named-pipe suite there (not just a Linux cross-check) and the
   # frontend tests, whose fixtures must not depend on the runner's OS.
