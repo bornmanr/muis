@@ -44,7 +44,7 @@ export MUIS_SOCKET_NAME="muis-notify-live-${RANDOM}${RANDOM}"
 # (what the opencode plugin sends when the user replies) clears it, a later
 # notification marks it again, and the second shell line (`true`) clears it
 # as "command" — the shell-tab rule.
-export MUIS_TEST_COMMAND="printf %s $MARKER > $MARKER_FILE; printf '\033]9;muis-osc9\007\033]777;notify;muis-osc777;body777\007\033]99;i=1:d=1;muis-osc99\007'; $INSTALL_DIR/muis-notify --title muis-live --body cli-notify; sleep 0.5; $INSTALL_DIR/muis-notify --title muis-state --body state-seen; sleep 0.5; $INSTALL_DIR/muis-notify --running; sleep 0.5; $INSTALL_DIR/muis-notify --title muis-state --body state-seen-again
+export MUIS_TEST_COMMAND="printf %s $MARKER > $MARKER_FILE; printf '\033]9;muis-osc9\007\033]777;notify;muis-osc777;body777\007\033]99;i=1:d=1;muis-osc99\007'; $INSTALL_DIR/muis-notify --title muis-live --body cli-notify; sleep 0.5; $INSTALL_DIR/muis-notify --title muis-state --body state-seen; sleep 0.5; $INSTALL_DIR/muis-notify --running; sleep 0.5; $INSTALL_DIR/muis-notify --title muis-state --body state-seen-again; sleep 0.5; $INSTALL_DIR/muis-agent report working --agent opencode; sleep 0.5; $INSTALL_DIR/muis-agent report done --agent opencode; sleep 0.5; $INSTALL_DIR/muis-agent report working --agent opencode --resumed; sleep 0.5; $INSTALL_DIR/muis-notify --title muis-state --body state-final
 true"
 export GDK_BACKEND=x11
 export LIBGL_ALWAYS_SOFTWARE=1
@@ -160,6 +160,13 @@ xvfb-run -a -s "-screen 0 1280x800x24" bash -Eeuo pipefail -c '
   # escaped double quotes rather than embedded single quotes.
   wait_for "\"attention\":\"seen\"" "a visible-tab notification was not marked seen"
   wait_for "\"reason\":\"resumed\"" "muis-notify --running did not clear the mark"
+  # The real `muis-agent` lifecycle reports must survive the socket and reach
+  # the frontend: working, then done, then a resumed working that clears the
+  # mark. --resumed is what distinguishes a user reply from a background
+  # execution, so a dropped flag shows up as a missing agent-working clear.
+  wait_for "\"state\":\"working\"" "muis-agent report working never reached the frontend"
+  wait_for "\"state\":\"done\"" "muis-agent report done never reached the frontend"
+  wait_for "\"reason\":\"agent-working\"" "muis-agent report --resumed did not clear the mark"
   if (( $(grep -Fc "\"attention-marked\"" "$LOG") < 3 )); then
     echo "the alert was never raised again after being cleared" >&2
     echo "test artifacts: $RUN_DIR" >&2

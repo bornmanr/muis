@@ -403,15 +403,28 @@ async function saveNow(): Promise<void> {
   return saveInFlight;
 }
 
+/**
+ * Handlers registered with no backend at all (the static preview the browser
+ * e2e suite serves). `window.__muisEvent` replays what the shell would send,
+ * so notification chrome is tested against the real render path. Tauri and
+ * the browser host set BACKEND and never get this hook.
+ */
+const previewHandlers = new Map<string, Set<(payload: unknown) => void>>();
+
 // `muis-notify` clients reach the shell over a local socket; the shell
 // forwards each request as an event. Browser mode gets the same events over
 // the page's WebSocket, so only the subscription differs.
 function subscribe<T>(event: string, handler: (payload: T) => void): void {
+  if (!BACKEND) {
+    let handlers = previewHandlers.get(event);
+    if (!handlers) previewHandlers.set(event, (handlers = new Set()));
+    handlers.add(handler as (payload: unknown) => void);
+    return;
+  }
   if (IS_SERVE) {
     onServeEvent(event, (payload) => handler(payload as T));
     return;
   }
-  if (!IN_TAURI) return;
   void listen<T>(event, (e) => handler(e.payload)).catch((e: unknown) => {
     const w = window as unknown as { __muisErrors?: string[] };
     w.__muisErrors ??= [];
@@ -427,6 +440,20 @@ subscribe<CliOpenUrl>("muis-open-url", handleOpenUrl);
 subscribe<{ tab_id?: string }>("muis-focus-tab", (e) => {
   if (e?.tab_id) focusTabById(e.tab_id);
 });
+
+if (!BACKEND) {
+  const w = window as unknown as {
+    __muisEvent?: (event: string, payload: unknown) => number;
+  };
+  w.__muisEvent = (event, payload) => {
+    let delivered = 0;
+    for (const handler of previewHandlers.get(event) ?? []) {
+      handler(payload);
+      delivered++;
+    }
+    return delivered;
+  };
+}
 
 /** View options; loaded from disk in init, edited in the settings dialog. */
 let cfg: AppConfig = defaultConfig();
