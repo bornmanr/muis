@@ -332,6 +332,8 @@ interface CliAgentState {
   session?: string | null;
   agent?: string | null;
   model?: string | null;
+  /** The user picked the work back up; clears a needs-you mark. */
+  resumed?: boolean;
 }
 
 /** Tabs whose restore launch already ran this session. */
@@ -401,15 +403,28 @@ async function saveNow(): Promise<void> {
   return saveInFlight;
 }
 
+/**
+ * Handlers registered with no backend at all (the static preview the browser
+ * e2e suite serves). `window.__muisEvent` replays what the shell would send,
+ * so notification chrome is tested against the real render path. Tauri and
+ * the browser host set BACKEND and never get this hook.
+ */
+const previewHandlers = new Map<string, Set<(payload: unknown) => void>>();
+
 // `muis-notify` clients reach the shell over a local socket; the shell
 // forwards each request as an event. Browser mode gets the same events over
 // the page's WebSocket, so only the subscription differs.
 function subscribe<T>(event: string, handler: (payload: T) => void): void {
+  if (!BACKEND) {
+    let handlers = previewHandlers.get(event);
+    if (!handlers) previewHandlers.set(event, (handlers = new Set()));
+    handlers.add(handler as (payload: unknown) => void);
+    return;
+  }
   if (IS_SERVE) {
     onServeEvent(event, (payload) => handler(payload as T));
     return;
   }
-  if (!IN_TAURI) return;
   void listen<T>(event, (e) => handler(e.payload)).catch((e: unknown) => {
     const w = window as unknown as { __muisErrors?: string[] };
     w.__muisErrors ??= [];
@@ -425,6 +440,20 @@ subscribe<CliOpenUrl>("muis-open-url", handleOpenUrl);
 subscribe<{ tab_id?: string }>("muis-focus-tab", (e) => {
   if (e?.tab_id) focusTabById(e.tab_id);
 });
+
+if (!BACKEND) {
+  const w = window as unknown as {
+    __muisEvent?: (event: string, payload: unknown) => number;
+  };
+  w.__muisEvent = (event, payload) => {
+    let delivered = 0;
+    for (const handler of previewHandlers.get(event) ?? []) {
+      handler(payload);
+      delivered++;
+    }
+    return delivered;
+  };
+}
 
 /** View options; loaded from disk in init, edited in the settings dialog. */
 let cfg: AppConfig = defaultConfig();
@@ -1303,8 +1332,9 @@ function observeOsc(sessionId: string, tab: Tab, data: Uint8Array): void {
       }
       changed = true;
     } else if (ev.type === "agent-state") {
-      // OSC 777 fallback for agents that cannot run `muis-agent`.
-      if (isAgentState(ev.state) && applyAgentState(tabNow, ev.state, null, null, null)) {
+      // OSC 777 fallback for agents that cannot run `muis-agent`. It has no
+      // separate reply channel, so `working` is the agent resuming.
+      if (isAgentState(ev.state) && applyAgentState(tabNow, ev.state, null, null, null, true)) {
         changed = true;
       }
     } else if (ev.type === "notify") {
@@ -2135,7 +2165,10 @@ function loadTabMeta(el: HTMLElement, tab: Tab): void {
 }
 
 function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
-  const done = isTabDone(tab.id);
+  const agentState = agentStates.stateOf(tab.id, Date.now());
+  // A running agent is not a completion. Keep the green "needs you" tint for
+  // tabs that actually wait on the user; a working tab reads blue instead.
+  const done = isTabDone(tab.id) && agentState !== "working";
   const d = el("div", "tab" + (selected ? " active" : "") + (done ? " done" : ""));
   d.dataset.i = String(ws.tabs.findIndex((t) => t.id === tab.id));
   const label = tabLabel(tab);
@@ -2156,7 +2189,6 @@ function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
   //
   // The agent's own report wins over the completion heuristic: it can say
   // *why* the tab is waiting (blocked vs finished), which output never can.
-  const agentState = agentStates.stateOf(tab.id, Date.now());
   const dead = activity.exited.has(tab.id);
   const parked = parkedTabs.has(tab.id);
   const attention = tabAttention(tab.id);
@@ -2172,9 +2204,11 @@ function tabElement(ws: Workspace, tab: Tab, selected: boolean): HTMLElement {
         ? " parked"
         : agentState === "blocked"
           ? " blocked"
-          : attention === "unseen"
-            ? " unseen"
-            : "");
+          : agentState === "working"
+            ? " working"
+            : attention === "unseen"
+              ? " unseen"
+              : "");
     d.append(el("span", cls, chip));
   }
   const agentText = agentLabel(agentStates.get(tab.id));
@@ -5101,15 +5135,23 @@ function clearAgentSession(tabId: string): void {
 
 /**
  * A `muis-agent report`: the agent says what it is doing. This is the only
- * source of `blocked` — a state no amount of output inspection can infer —
- * and `working` clears a waiting mark, because the agent picked the work
- * back up without the user typing.
+ * source of `blocked` — a state no amount of output inspection can infer.
+ * A `working` report always updates the state, but only a resume clears the
+ * waiting mark: opencode also starts background executions, and those must
+ * not make a tab stop needing the user.
  */
 function handleAgentState(report: CliAgentState): void {
   if (!isAgentState(report.state)) return;
   const tab = tabForReport(store.workspaces, report.tab_id, report.session);
   if (!tab) return;
-  applyAgentState(tab, report.state, report.agent ?? null, report.model ?? null, report.session ?? null);
+  applyAgentState(
+    tab,
+    report.state,
+    report.agent ?? null,
+    report.model ?? null,
+    report.session ?? null,
+    report.resumed === true,
+  );
   reportDebugStage("agent-state", { tab: tab.id, state: report.state });
   renderTabs();
   renderSessions();
@@ -5120,7 +5162,9 @@ function handleAgentState(report: CliAgentState): void {
 /**
  * Record one report against a tab. Returns true when the chrome changed.
  * Split out from the event handler so the OSC 777 fallback takes the same
- * path as the CLI hook.
+ * path as the CLI hook. `resumed` says the user picked the work back up
+ * (rather than the agent starting background work): only that clears a
+ * waiting mark.
  */
 function applyAgentState(
   tab: Tab,
@@ -5128,10 +5172,16 @@ function applyAgentState(
   agent: string | null,
   model: string | null,
   session: string | null,
+  resumed: boolean,
 ): boolean {
+  // A background execution must not erase a pending approval: no new work
+  // starts until the user answers, so blocked is still the truth.
+  if (state === "working" && !resumed && agentStates.stateOf(tab.id, Date.now()) === "blocked") {
+    return false;
+  }
   agentStates.report(tab.id, { state, agent, model, session, at: Date.now() });
   if (state === "working") {
-    if (!doneTabs.has(tab.id)) return false;
+    if (!resumed || !doneTabs.has(tab.id)) return false;
     doneTabs.clear(tab.id);
     reportDebugStage("attention-cleared", { tab: tab.id, reason: "agent-working" });
     return true;

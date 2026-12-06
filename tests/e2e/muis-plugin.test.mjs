@@ -15,13 +15,18 @@ import plugin, {
   quoteForCmd,
   runHelper,
   SESSION_EVENTS,
+  WORKING_BEAT_MS,
 } from "../../crates/muis-shell/opencode-plugin/muis.js";
 
 /** Build a plugin instance that records each helper call as a string. */
 function harness() {
   const calls = [];
   const record = (kind) => (args) => calls.push(`${kind} ${args.join(" ")}`);
-  const plugin = createMuisPlugin({ reportAgent: record("agent"), notify: record("notify") });
+  const plugin = createMuisPlugin({
+    reportAgent: record("agent"),
+    notify: record("notify"),
+    reportState: record("state"),
+  });
   return { plugin, calls };
 }
 
@@ -43,9 +48,13 @@ test("default export is a V2 definition opencode can load", () => {
   assert.deepEqual(SESSION_EVENTS, [
     "session.created",
     "session.renamed",
+    "session.deleted",
     "session.idle",
+    "session.execution.started",
     "session.execution.succeeded",
     "session.execution.failed",
+    "session.execution.interrupted",
+    "session.step.started",
     "form.created",
     "form.replied",
     "permission.asked",
@@ -186,6 +195,11 @@ test("prompt also clears the waiting mark", () => {
   const { plugin, calls } = harness();
   plugin.prompt("ses_exact2");
   assert.match(calls.join("\n"), /notify --running --session ses_exact2/);
+  // Only a user resume clears the mark, never a background execution.
+  assert.match(
+    calls.join("\n"),
+    /state report working --agent opencode --resumed --session ses_exact2/,
+  );
 });
 
 test("notifications carry the session so muis can find the tab", () => {
@@ -203,19 +217,90 @@ test("answering a permission or a form clears the waiting mark", () => {
   plugin.event({ type: "permission.replied", data: { sessionID: "ses_perm" } });
   plugin.event({ type: "form.replied", data: { sessionID: "ses_form" } });
   assert.deepEqual(calls, [
+    "state report working --agent opencode --resumed --session ses_perm",
     "notify --running --session ses_perm",
+    "state report working --agent opencode --resumed --session ses_form",
     "notify --running --session ses_form",
   ]);
 });
 
-test("execution events alone never clear the mark", () => {
+test("an execution start reports working without clearing the mark", () => {
   // Background work (title generation, subagents, compaction) starts
-  // executions; only the user answering should clear a waiting tab.
+  // executions; only the user answering should clear a waiting tab. The
+  // state must still follow the execution, or a tab keeps claiming the
+  // previous turn's `done` while a new turn runs.
   const { plugin, calls } = harness();
   plugin.event(created("ses_bg", { title: "Background" }));
   calls.length = 0;
   plugin.event({ type: "session.execution.started", data: { sessionID: "ses_bg" } });
-  assert.deepEqual(calls, []);
+  assert.deepEqual(calls, [
+    "state report working --agent opencode --session ses_bg",
+  ]);
+  assert.doesNotMatch(calls[0], /--resumed/);
+  plugin.dispose();
+});
+
+test("a running turn heartbeats so a long silent step stays working", (t) => {
+  // muis expires an unreported working state after 90s. A turn that streams
+  // nothing for minutes (a long model step) must keep reporting, or the tab
+  // loses its only honest status.
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { plugin, calls } = harness();
+  plugin.event(created("ses_long", { title: "Long turn" }));
+  calls.length = 0;
+  plugin.event({ type: "session.execution.started", data: { sessionID: "ses_long" } });
+  assert.deepEqual(calls, ["state report working --agent opencode --session ses_long"]);
+
+  t.mock.timers.tick(WORKING_BEAT_MS);
+  assert.equal(calls.length, 2);
+  assert.match(calls[1], /^state report working --agent opencode --session ses_long$/);
+
+  // The turn ended: no more beats may resurrect `working`.
+  plugin.event({ type: "session.execution.succeeded", data: { sessionID: "ses_long" } });
+  const afterEnd = calls.length;
+  t.mock.timers.tick(WORKING_BEAT_MS * 4);
+  assert.equal(calls.length, afterEnd);
+});
+
+test("a pending approval pauses the heartbeat until the reply", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { plugin, calls } = harness();
+  plugin.event(created("ses_pause", { title: "Pause" }));
+  plugin.event({ type: "session.execution.started", data: { sessionID: "ses_pause" } });
+  calls.length = 0;
+  plugin.event({
+    type: "permission.asked",
+    data: { sessionID: "ses_pause", action: "bash" },
+  });
+  const afterBlocked = calls.length;
+  t.mock.timers.tick(WORKING_BEAT_MS * 3);
+  assert.equal(calls.length, afterBlocked, "blocked must not be overwritten by a beat");
+
+  plugin.event({ type: "permission.replied", data: { sessionID: "ses_pause" } });
+  t.mock.timers.tick(WORKING_BEAT_MS);
+  assert.match(
+    calls.at(-1),
+    /^state report working --agent opencode --session ses_pause$/,
+    "the reply restarts the beat",
+  );
+  plugin.dispose();
+});
+
+test("an interrupted turn settles to idle without a toast", (t) => {
+  t.mock.timers.enable({ apis: ["setInterval"] });
+  const { plugin, calls } = harness();
+  plugin.event(created("ses_cancel", { title: "Ships" }));
+  plugin.event({ type: "session.execution.started", data: { sessionID: "ses_cancel" } });
+  calls.length = 0;
+  plugin.event({
+    type: "session.execution.interrupted",
+    data: { sessionID: "ses_cancel", reason: "user" },
+  });
+  assert.deepEqual(calls, [
+    "state report idle --agent opencode --session ses_cancel",
+  ]);
+  t.mock.timers.tick(WORKING_BEAT_MS * 3);
+  assert.equal(calls.length, 1, "an ended turn must not keep beating");
 });
 
 test("a completion after a reply still raises an alert", () => {
@@ -252,7 +337,7 @@ test("session.idle notifies without overriding the TUI route", () => {
   calls.length = 0;
   plugin.event({ type: "session.idle", data: { sessionID: "ses_idle" } });
   const joined = calls.join("\n");
-  assert.doesNotMatch(joined, /agent /);
+  assert.doesNotMatch(joined, /agent session /);
   assert.match(joined, /notify --title p/);
 });
 
@@ -306,16 +391,19 @@ test("alert contract: every alert is session-routed and every reply clears", () 
       name: "permission replied",
       event: { type: "permission.replied", data: { sessionID: "ses_c" } },
       want: /^notify --running --session ses_c$/,
+      state: /^state report working --agent opencode --resumed --session ses_c$/,
     },
     {
       name: "permission rejected",
       event: { type: "permission.rejected", data: { sessionID: "ses_c" } },
       want: /^notify --running --session ses_c$/,
+      state: /^state report working --agent opencode --resumed --session ses_c$/,
     },
     {
       name: "form replied",
       event: { type: "form.replied", data: { sessionID: "ses_c" } },
       want: /^notify --running --session ses_c$/,
+      state: /^state report working --agent opencode --resumed --session ses_c$/,
     },
   ];
 
@@ -324,8 +412,18 @@ test("alert contract: every alert is session-routed and every reply clears", () 
     plugin.event(created("ses_c", { title: "Project", location: { directory: "/w/Project" } }));
     calls.length = 0;
     plugin.event(c.event);
-    assert.equal(calls.length, 1, `${c.name}: expected exactly one helper call`);
-    assert.match(calls[0], c.want, `${c.name}: unexpected helper call ${calls[0]}`);
+    // Every alert carries the session, and every one also updates the state.
+    const notifies = calls.filter((call) => call.startsWith("notify "));
+    const states = calls.filter((call) => call.startsWith("state "));
+    assert.equal(notifies.length, 1, `${c.name}: expected exactly one notification`);
+    assert.match(notifies[0], c.want, `${c.name}: unexpected helper call ${notifies[0]}`);
+    assert.equal(states.length, 1, `${c.name}: expected exactly one state report`);
+    assert.match(
+      states[0],
+      c.state ?? /^state report (blocked|done) --agent opencode --session ses_c$/,
+      `${c.name}: unexpected state report ${states[0]}`,
+    );
+    plugin.dispose();
   }
 
   // Every case must be subscribed, or opencode would never deliver it.
@@ -339,6 +437,7 @@ test("a prompt reply clears the mark for its own session", () => {
   plugin.prompt("ses_prompt");
   assert.deepEqual(calls, [
     "agent session ses_prompt",
+    "state report working --agent opencode --resumed --session ses_prompt",
     "notify --running --session ses_prompt",
   ]);
 });

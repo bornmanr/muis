@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "test": "node --test muis.test.mjs muis-plugin.test.mjs muis-tui-plugin.test.mjs",
+    "test": "node --test muis.test.mjs notify-ui.test.mjs muis-plugin.test.mjs muis-tui-plugin.test.mjs",
     "test:live": "node live.mjs",
     "test:live:x11": "bash live-x11.sh"
   },

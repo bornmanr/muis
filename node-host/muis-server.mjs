@@ -1229,6 +1229,7 @@ function parseFlags(argv) {
     if (arg === "--running") flags.running = true;
     else if (arg === "--hook") flags.hook = true;
     else if (arg === "--check") flags.check = true;
+    else if (arg === "--resumed") flags.resumed = true;
     else if (arg === "--title") flags.title = value("--title");
     else if (arg === "--body") flags.body = value("--body");
     else if (arg === "--tab") flags.tab = value("--tab");
@@ -1434,6 +1435,7 @@ async function agentMode(argv) {
       ...(flags.agent ? { agent: flags.agent } : {}),
       ...(flags.model ? { model: flags.model } : {}),
       ...(flags.session ? { session: flags.session } : {}),
+      ...(flags.resumed ? { resumed: true } : {}),
     };
   } else if (command === "open") {
     if (!/^https?:\/\//.test(first ?? "")) {
@@ -1466,7 +1468,7 @@ async function agentMode(argv) {
     console.error(
       "usage: muis-agent session <ID> [--dir DIR] [--todo-done N] [--todo-total N]\n" +
         "       muis-agent clear\n" +
-        "       muis-agent report <working|blocked|done|idle> [--agent NAME] [--model NAME] [--session ID]\n" +
+        "       muis-agent report <working|blocked|done|idle> [--agent NAME] [--model NAME] [--session ID] [--resumed]\n" +
         "       muis-agent open <URL> | view <PATH>",
     );
     return 2;
