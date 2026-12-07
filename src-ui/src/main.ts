@@ -40,6 +40,7 @@ import { NotifyRouter, notifyEventFromCli, notifyEventFromCommand, type CliNotif
 import {
   agentCommandKind,
   agentKindOf,
+  bindReportedAgent,
   codexFallbackTitle,
   codexResume,
   codexResumeLast,
@@ -59,6 +60,7 @@ import {
   restoreQueue,
   shouldClearAgentOnCommandEnd,
   validSessionIdFor,
+  wantsAgentFallback,
   type AgentSessionInfo,
   type RestoreEntry,
 } from "./agentSessions";
@@ -1330,6 +1332,13 @@ function observeOsc(sessionId: string, tab: Tab, data: Uint8Array): void {
       }
       changed = true;
     } else if (ev.type === "agent-state") {
+      // The agent's own terminal integration names it (`app=codex`). Bind
+      // the tab now: on a shell whose OSC 133 markers carry no command text
+      // nothing else would, and the tab would keep the shell's title with no
+      // agent tag until the first turn completed.
+      if (bindReportedAgent(tabNow, ev.app)) {
+        changed = true;
+      }
       // Codex reports exact lifecycle state through OSC 7501, and simpler
       // agents use the OSC 777 fallback. Either way `working` is the agent
       // resuming: the user replied or approved, so the waiting mark goes.
@@ -2102,22 +2111,17 @@ function toggleFreezeTitle(ws: Workspace, tab: Tab): void {
 
 /**
  * Tab label precedence: manual name, conversation title, meaningful shell
- * title, last command, then a short agent fallback. A Codex tab whose
- * command is `codex resume …` shows "Codex" until its thread name arrives.
+ * title, last command, then a short agent fallback. A Codex tab shows
+ * "Codex" from the moment Codex identifies itself until its thread name
+ * arrives, even on shells that never report the command line.
  */
 function tabLabel(tab: Tab): string {
   const cmd = commandTracker.state(tab.id).lastCmd;
-  const label = tabLabelOf(tab.title, tab.manual, cmd, tab.agentTitle);
   const kind = agentKindOf(tab);
-  if (
-    !tab.manual &&
-    !tab.agentTitle &&
-    (kind === "codex" || kind === "claude") &&
-    agentCommandKind(cmd) === kind
-  ) {
+  if (wantsAgentFallback(kind, cmd, tab.manual, tab.agentTitle)) {
     return codexFallbackTitle(kind);
   }
-  return label;
+  return tabLabelOf(tab.title, tab.manual, cmd, tab.agentTitle);
 }
 
 /** Per-cwd git/port metadata, fetched on hover and cached briefly. */
