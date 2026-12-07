@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   agentCommandKind,
   agentKindOf,
+  bindReportedAgent,
   codexResume,
   codexResumeLast,
   dirsCompatible,
@@ -25,6 +26,7 @@ import {
   shouldClearAgentOnCommandEnd,
   validSessionId,
   validSessionIdFor,
+  wantsAgentFallback,
   type AgentSessionInfo,
   applyAgentReport,
   isInjectedResume,
@@ -552,5 +554,56 @@ describe("isInjectedResume", () => {
     expect(isInjectedResume(injected, "opencode --session ses_other")).toBe(false);
     expect(isInjectedResume(undefined, "opencode --session ses_abc")).toBe(false);
     expect(isInjectedResume(injected, null)).toBe(false);
+  });
+});
+
+describe("bindReportedAgent", () => {
+  const codexId = "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa";
+
+  it("tags the tab from the agent's own terminal report", () => {
+    const t = tab();
+    expect(bindReportedAgent(t, "codex")).toBe(true);
+    expect(t.agentKind).toBe("codex");
+    expect(t.agentSession).toBeUndefined();
+  });
+
+  it("drops a session that belongs to the agent being replaced", () => {
+    const t = tab({
+      agentKind: "opencode",
+      agentSession: "ses_abc",
+      agentSessionDir: "/home/user/project",
+      agentTitle: "Fix the clock",
+    });
+    expect(bindReportedAgent(t, "codex")).toBe(true);
+    expect(t.agentKind).toBe("codex");
+    expect(t.agentSession).toBeUndefined();
+    expect(t.agentSessionDir).toBeUndefined();
+    expect(t.agentTitle).toBeUndefined();
+  });
+
+  it("reports no change for the same agent or an unknown label", () => {
+    const t = tab({ agentKind: "codex", agentSession: codexId });
+    expect(bindReportedAgent(t, "codex")).toBe(false);
+    expect(bindReportedAgent(t, "aider")).toBe(false);
+    expect(bindReportedAgent(t, null)).toBe(false);
+    expect(t.agentKind).toBe("codex");
+    expect(t.agentSession).toBe(codexId);
+  });
+});
+
+describe("wantsAgentFallback", () => {
+  it("shows the agent name when the command or the live report names it", () => {
+    expect(wantsAgentFallback("codex", "codex resume --last", false, null)).toBe(true);
+    // fish on Veldmuis emits OSC 133 without the command text.
+    expect(wantsAgentFallback("codex", null, false, null)).toBe(true);
+    expect(wantsAgentFallback("claude", null, false, "")).toBe(true);
+  });
+
+  it("yields to a manual name, a conversation title or another agent", () => {
+    expect(wantsAgentFallback("codex", "codex", true, null)).toBe(false);
+    expect(wantsAgentFallback("codex", "codex", false, "Fix the clock")).toBe(false);
+    expect(wantsAgentFallback("codex", "opencode", false, null)).toBe(false);
+    expect(wantsAgentFallback("opencode", null, false, null)).toBe(false);
+    expect(wantsAgentFallback(null, null, false, null)).toBe(false);
   });
 });

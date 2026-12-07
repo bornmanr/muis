@@ -57,6 +57,49 @@ export function agentKindOf(
 }
 
 /**
+ * Bind a tab to the agent that names itself in its own terminal report.
+ *
+ * Codex writes `OSC 7501;state=…:app=codex` and Claude-style hooks may name
+ * themselves too. That report comes from the tab's own pty, so it is the
+ * earliest trustworthy answer even on shells whose OSC 133 markers carry no
+ * command text (fish on Veldmuis), where nothing else binds the tab until a
+ * turn completes. A session id that belongs to another agent is dropped
+ * rather than reused.
+ */
+export function bindReportedAgent(
+  tab: Pick<Tab, "agentKind" | "agentSession" | "agentSessionDir" | "agentTitle">,
+  agent: string | null | undefined,
+): boolean {
+  if (!isAgentKind(agent)) return false;
+  if (agentKindOf(tab) === agent && tab.agentKind === agent) return false;
+  if (tab.agentSession && !validSessionIdFor(agent, tab.agentSession)) {
+    delete tab.agentSession;
+    delete tab.agentSessionDir;
+    delete tab.agentTitle;
+  }
+  tab.agentKind = agent;
+  return true;
+}
+
+/**
+ * Whether the tab should read the agent's short name until its conversation
+ * title arrives. A recognised `codex`/`claude` command always qualifies; a
+ * tab bound by the agent's own live report qualifies even when the shell
+ * never reported the command line.
+ */
+export function wantsAgentFallback(
+  kind: AgentKind | null,
+  cmd: string | null | undefined,
+  manual: boolean | undefined,
+  agentTitle: string | null | undefined,
+): boolean {
+  if (manual || agentTitle?.trim()) return false;
+  if (kind !== "codex" && kind !== "claude") return false;
+  const launched = agentCommandKind(cmd);
+  return launched === kind || launched === null;
+}
+
+/**
  * Normalize a path for comparison: forward slashes, no trailing slash, and
  * an upper-case drive letter (Windows does not care about its case).
  * `C:\Users\Me\` and `c:/users/me` compare equal through `sameDir`.
