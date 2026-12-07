@@ -8,11 +8,13 @@ import {
   isOpencodeCommand,
   isOpencodeTitle,
   isRestorableAgent,
+  isAgentResumeCommand,
   isUuidSessionId,
   latchPatch,
   normalizeDir,
   opencodeTitleFromLabel,
   pickCodexSession,
+  pickNewCodexSession,
   pickSessionByTitle,
   planCodexRestore,
   projectIdForTab,
@@ -287,13 +289,43 @@ describe("codex sessions", () => {
   });
 
   it("builds the exact resume command", () => {
-    expect(codexResume(id)).toBe(`codex resume ${id}`);
-    expect(codexResume(id, true)).toBe(`codex --no-daemon resume ${id}`);
-    expect(codexResumeLast()).toBe("codex resume --last");
-    expect(codexResumeLast(true)).toBe("codex --no-daemon resume --last");
+    expect(codexResume(id)).toBe(`codex --no-daemon resume ${id}`);
+    expect(codexResumeLast()).toBe("codex --no-daemon resume --last");
     // The standalone form still reads as a codex launch for the tab binding.
-    expect(agentCommandKind(codexResume(id, true))).toBe("codex");
-    expect(agentCommandKind(codexResumeLast(true))).toBe("codex");
+    expect(agentCommandKind(codexResume(id))).toBe("codex");
+    expect(agentCommandKind(codexResumeLast())).toBe("codex");
+    // A resume line keeps the session; a fresh launch starts a new chat.
+    expect(isAgentResumeCommand("codex", codexResume(id))).toBe(true);
+    expect(isAgentResumeCommand("codex", codexResumeLast())).toBe(true);
+    expect(isAgentResumeCommand("codex", "codex")).toBe(false);
+    expect(isAgentResumeCommand("opencode", "opencode --session ses_x")).toBe(true);
+    expect(isAgentResumeCommand("opencode", "opencode")).toBe(false);
+  });
+
+  it("binds a fresh codex launch to the rollout it just created", () => {
+    const launchedAt = 1_000_000;
+    const list: AgentSessionInfo[] = [
+      { id, title: "new", directory: "/repo", modified: launchedAt + 800 },
+      {
+        id: "01a120a6-e4a2-7440-ac83-f3bbbc58f4fb",
+        title: "old",
+        directory: "/repo",
+        modified: launchedAt - 60_000,
+      },
+      {
+        id: "01a120a6-e4a2-7440-ac83-f3bbbc58f4fc",
+        title: "other dir",
+        directory: "/elsewhere",
+        modified: launchedAt + 900,
+      },
+    ];
+    expect(pickNewCodexSession(list, "/repo", launchedAt)).toBe(id);
+    // An already claimed rollout is not stolen by a sibling tab.
+    expect(
+      pickNewCodexSession(list, "/repo", launchedAt, new Set([id])),
+    ).toBeNull();
+    // Nothing written since the launch: leave the tab alone.
+    expect(pickNewCodexSession(list.slice(1), "/repo", launchedAt)).toBeNull();
   });
 
   it("recognizes codex and claude command lines, including Windows shims", () => {

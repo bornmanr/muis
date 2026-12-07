@@ -230,4 +230,33 @@ describe("OscParser", () => {
       { type: "notify", title: "t", body: "body", source: "osc777" },
     ]);
   });
+
+  it("reads Codex's OSC 7501 lifecycle states without any hook install", () => {
+    const p = new OscParser();
+    expect(p.push(enc.encode(`${ESC}]7501;state=idle:app=codex\x07`))).toEqual([
+      { type: "agent-state", state: "idle", app: "codex" },
+    ]);
+    expect(p.push(enc.encode(`${ESC}]7501;state=working:app=codex\x07`))).toEqual([
+      { type: "agent-state", state: "working", app: "codex" },
+    ]);
+    expect(p.push(enc.encode(`${ESC}]7501;state=done:app=codex\x07`))).toEqual([
+      { type: "agent-state", state: "done", app: "codex" },
+    ]);
+    // An approval prompt is "waiting" to Codex and "blocked" to muis.
+    expect(
+      p.push(enc.encode(`${ESC}]7501;state=waiting:app=codex:kind=permission\x07`)),
+    ).toEqual([{ type: "agent-state", state: "blocked", app: "codex" }]);
+    expect(p.push(enc.encode(`${ESC}]7501;state=clear\x07`))).toEqual([
+      { type: "agent-clear" },
+    ]);
+    expect(p.push(enc.encode(`${ESC}]7501;state=nonsense:app=codex\x07`))).toEqual([]);
+  });
+
+  it("reassembles an OSC 7501 sequence split across output chunks", () => {
+    const p = new OscParser();
+    expect(p.push(enc.encode(`${ESC}]7501;state=wor`))).toEqual([]);
+    expect(p.push(enc.encode(`king:app=codex\x07`))).toEqual([
+      { type: "agent-state", state: "working", app: "codex" },
+    ]);
+  });
 });

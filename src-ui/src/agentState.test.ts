@@ -48,6 +48,17 @@ describe("AgentStateTracker", () => {
     expect(t.stateOf("t1", 1_000 + WORKING_TTL_MS + 1)).toBe("idle");
   });
 
+  it("keeps a long working turn alive while output keeps arriving", () => {
+    const t = new AgentStateTracker();
+    t.report("t1", report({ state: "working", at: 1_000 }));
+    t.touch("t1", 1_000 + WORKING_TTL_MS);
+    expect(t.stateOf("t1", 1_000 + WORKING_TTL_MS + 1)).toBe("working");
+    // Touching a blocked/done report must not extend or revive it.
+    t.report("t2", report({ state: "blocked", at: 1_000 }));
+    t.touch("t2", 1_000 + WORKING_TTL_MS * 2);
+    expect(t.get("t2")?.at).toBe(1_000);
+  });
+
   it("never expires blocked or done", () => {
     const t = new AgentStateTracker();
     t.report("t1", report({ state: "blocked", at: 1_000 }));

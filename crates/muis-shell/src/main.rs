@@ -26,14 +26,14 @@ use muis_core::notify::ClientRequest;
 use snor::{ChatRequest, SnorEngine, SnorStatus};
 use tauri::{Emitter, Manager};
 
-/// Locate the worker binary in `dir`. Prefers the plain `muis-worker`
-/// sibling that the Arch package ships; falls back to a triple-suffixed
-/// sidecar name (`muis-worker-x86_64-unknown-linux-gnu`).
-fn find_worker_in(dir: &Path) -> Option<PathBuf> {
-    let plain = dir.join("muis-worker");
+/// Resolve one shipped sidecar next to the shell executable: the plain name,
+/// then a target-triple-suffixed variant (`muis-worker-x86_64-...`).
+fn find_sidecar_in(dir: &Path, name: &str) -> Option<PathBuf> {
+    let plain = dir.join(name);
     if plain.is_file() {
         return Some(plain);
     }
+    let prefix = format!("{name}-");
     let mut matches: Vec<PathBuf> = std::fs::read_dir(dir)
         .ok()?
         .filter_map(|entry| entry.ok())
@@ -41,12 +41,29 @@ fn find_worker_in(dir: &Path) -> Option<PathBuf> {
         .filter(|path| {
             path.file_name()
                 .and_then(|n| n.to_str())
-                .map(|n| n.starts_with("muis-worker-"))
+                .map(|n| n.starts_with(&prefix))
                 .unwrap_or(false)
         })
         .collect();
     matches.sort();
     matches.into_iter().next()
+}
+
+/// The worker sidecar name, for the paths that predate the generic lookup.
+fn find_worker_in(dir: &Path) -> Option<PathBuf> {
+    find_sidecar_in(dir, "muis-worker")
+}
+
+/// The notify helper Codex should exec. The Linux package ships
+/// `muis-notify` next to `muis`; fall back to PATH for other layouts.
+fn codex_notify_argv() -> Vec<String> {
+    let helper = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+        .and_then(|dir| find_sidecar_in(&dir, "muis-notify"))
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "muis-notify".to_string());
+    vec![helper, "--body".into(), "done".into()]
 }
 
 /// Locate the sibling worker binary next to the shell executable, as the
@@ -393,6 +410,9 @@ pub struct AgentSession {
     /// The opencode project this session belongs to, across its worktrees.
     #[serde(rename = "projectId")]
     pub project_id: String,
+    /// Codex rollout mtime (ms since epoch); absent for opencode listings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
 }
 
 /// Parse the JSON emitted by `opencode session list --format json`. Unknown
@@ -416,6 +436,7 @@ fn parse_agent_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
             title: r.title,
             directory: r.directory,
             project_id: r.project_id,
+            modified: None,
         })
         .collect())
 }
@@ -494,9 +515,10 @@ async fn codex_sessions() -> Vec<AgentSession> {
             .into_iter()
             .map(|s| AgentSession {
                 id: s.id,
-                title: String::new(),
+                title: s.title,
                 directory: s.directory,
                 project_id: String::new(),
+                modified: Some(s.modified_ms),
             })
             .collect()
     })
@@ -504,16 +526,22 @@ async fn codex_sessions() -> Vec<AgentSession> {
     .unwrap_or_default()
 }
 
-/// Opt-in standalone Codex mode. Codex 0.157+ runs the TUI through a shared
-/// `app-server` daemon, which makes lifecycle hooks inherit the first client's
-/// `MUIS_TAB_ID`. Disabling `daemon_auto_start` in Codex's own config is what
-/// covers codex the user launches, not only the resume lines muis types.
+/// Configure Codex for muis automatically: the global `notify` hook (turn
+/// completions, exact thread ids) and standalone mode (so each tab's hook
+/// inherits its own `MUIS_TAB_ID`). Idempotent; a foreign notify entry is
+/// never replaced. Runs once per launch from the frontend.
 #[tauri::command]
-async fn codex_standalone_set(enabled: bool) -> Result<muis_core::codex::StandaloneEdit, String> {
+async fn codex_integration() -> Result<muis_core::codex::Integration, String> {
     if test_mode() {
-        return Ok(muis_core::codex::StandaloneEdit::Skipped);
+        return Ok(muis_core::codex::Integration {
+            path: String::new(),
+            notify: codex_notify_argv(),
+            notify_edit: muis_core::codex::NotifyEdit::Already,
+            standalone: muis_core::codex::StandaloneEdit::Skipped,
+        });
     }
-    tauri::async_runtime::spawn_blocking(move || muis_core::codex::set_standalone(enabled))
+    let argv = codex_notify_argv();
+    tauri::async_runtime::spawn_blocking(move || muis_core::codex::ensure_integration(&argv))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -1024,7 +1052,7 @@ fn main() {
             install_opencode_plugin,
             opencode_sessions,
             codex_sessions,
-            codex_standalone_set,
+            codex_integration,
             list_subdirs,
             open_url,
             search_history,
@@ -1248,6 +1276,7 @@ mod tests {
                 title: "Fix it".into(),
                 directory: "/p".into(),
                 project_id: "proj_1".into(),
+                modified: None,
             }]
         );
         assert!(parse_agent_sessions("not json").is_err());

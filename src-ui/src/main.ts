@@ -46,11 +46,13 @@ import {
   codexTitleFor,
   dirsCompatible,
   isInjectedResume,
+  isAgentResumeCommand,
   tabForReport,
   applyAgentReport,
   isOpencodeTitle,
   opencodeResume,
   opencodeTitleFromLabel,
+  pickNewCodexSession,
   planCodexRestore,
   reservedSessionIds,
   resolveRestoreSession,
@@ -1245,6 +1247,11 @@ function ensureView(sessionId: string, tab: Tab): TabView {
 
 /** Shell-reported cwd/title (OSC 7 / OSC 0,2) and command markers (OSC 133). */
 function observeOsc(sessionId: string, tab: Tab, data: Uint8Array): void {
+  // Any output from a working agent keeps its report fresh; Codex reports
+  // state only at transitions, so its spinner/title repaints are the proof
+  // that a long turn is still alive.
+  const now = Date.now();
+  if (agentStates.stateOf(tab.id, now) === "working") agentStates.touch(tab.id, now);
   let parser = oscParsers.get(tab.id);
   if (!parser) {
     parser = new OscParser();
@@ -1284,17 +1291,8 @@ function observeOsc(sessionId: string, tab: Tab, data: Uint8Array): void {
       // starting codex in an old opencode tab) drops the previous session id;
       // the resume line keeps the id it is resuming.
       const startedAgent = agentCommandKind(cmd);
-      if (startedAgent) {
-        const keep = validSessionIdFor(startedAgent, tabNow.agentSession);
-        if (tabNow.agentKind !== startedAgent || (tabNow.agentSession && !keep)) {
-          tabNow.agentKind = startedAgent;
-          if (!keep) {
-            delete tabNow.agentSession;
-            delete tabNow.agentSessionDir;
-            delete tabNow.agentTitle;
-          }
-          changed = true;
-        }
+      if (startedAgent && bindStartedAgent(tabNow, startedAgent, cmd)) {
+        changed = true;
       }
       // A new command owns no old progress.
       if (tabProgress.delete(tabNow.id)) {
@@ -1332,11 +1330,30 @@ function observeOsc(sessionId: string, tab: Tab, data: Uint8Array): void {
       }
       changed = true;
     } else if (ev.type === "agent-state") {
-      // OSC 777 fallback for agents that cannot run `muis-agent`. It has no
-      // separate reply channel, so `working` is the agent resuming.
-      if (isAgentState(ev.state) && applyAgentState(tabNow, ev.state, null, null, null, true)) {
+      // Codex reports exact lifecycle state through OSC 7501, and simpler
+      // agents use the OSC 777 fallback. Either way `working` is the agent
+      // resuming: the user replied or approved, so the waiting mark goes.
+      if (
+        isAgentState(ev.state) &&
+        applyAgentState(tabNow, ev.state, ev.app ?? null, null, null, true)
+      ) {
         changed = true;
       }
+      // Codex persists a rollout when a turn starts, which is the first
+      // moment a brand-new tab has a thread id to remember. Bind it now so
+      // a restart in the middle of the first turn still resumes.
+      if (
+        (ev.state === "working" || ev.state === "done") &&
+        tabNow.agentKind === "codex" &&
+        !tabNow.agentSession
+      ) {
+        scheduleCodexCapture(tabNow.id);
+      }
+    } else if (ev.type === "agent-clear") {
+      // The agent's session ended (Codex emits this on exit/clear).
+      agentStates.forget(tabNow.id);
+      clearAgentSession(tabNow.id);
+      changed = true;
     } else if (ev.type === "notify") {
       // Terminal agents report completion with OSC 9/777/99 (or the
       // muis-notify CLI). Badge the tab when the user was not looking at
@@ -3686,10 +3703,6 @@ for (const s of ["block", "bar", "underline"]) {
 }
 const optCursorBlink = document.createElement("input");
 optCursorBlink.type = "checkbox";
-const optCodexStandalone = document.createElement("input");
-optCodexStandalone.type = "checkbox";
-optCodexStandalone.title =
-  "Run each tab's codex in its own process. Codex 0.157+ shares one app-server daemon per CODEX_HOME, and hooks inherit the first tab's tab id; standalone mode (--no-daemon) keeps every tab's chat bound to it. Off keeps the shared server so Codex work can continue after detaching.";
 const optBell = document.createElement("select");
 for (const s of ["none", "visual", "audible", "both"]) {
   const o = document.createElement("option");
@@ -3891,51 +3904,6 @@ for (const [id, label] of SEGMENTS) {
   segBox.append(wrap);
 }
 
-/** Opt-in Codex wiring: writes `notify` only when the user has no hook yet. */
-const codexSetup = document.createElement("button");
-codexSetup.type = "button";
-codexSetup.className = "btn";
-codexSetup.textContent = "Set up Codex notify hook";
-codexSetup.addEventListener("click", async () => {
-  try {
-    const result = await shellCall<{
-      changed: boolean;
-      path: string;
-      reason?: string;
-      notify: string[];
-      hooks: Record<string, string[]>;
-    }>("codex_hook_setup");
-    window.alert(
-      result.changed
-        ? `Codex notify written to ${result.path}.\n\nFor exact thread binding from the first prompt, also add:\n\n` +
-            Object.entries(result.hooks)
-              .map(([name, argv]) => `${name} = ${JSON.stringify(argv)}`)
-              .join("\n")
-        : `Left ${result.path} unchanged: ${result.reason ?? "notify already set"}.\n\n` +
-            `Muis command: ${JSON.stringify(result.notify)}`,
-    );
-  } catch (e) {
-    window.alert(`Codex setup failed: ${String(e)}`);
-  }
-});
-
-const codexHookCheck = document.createElement("button");
-codexHookCheck.type = "button";
-codexHookCheck.className = "btn";
-codexHookCheck.textContent = "Test Codex hook delivery";
-codexHookCheck.addEventListener("click", async () => {
-  try {
-    const result = await shellCall<{ ok: boolean; stderr?: string }>("codex_hook_check");
-    window.alert(
-      result.ok
-        ? "Hook delivered. muis should have shown a notification."
-        : `Hook was not delivered: ${result.stderr || "muis is not reachable"}`,
-    );
-  } catch (e) {
-    window.alert(`Hook check failed: ${String(e)}`);
-  }
-});
-
 const settingsButtons = document.createElement("div");
 settingsButtons.className = "settings-buttons";
 const settingsSave = document.createElement("button");
@@ -3957,11 +3925,6 @@ settingsBody.append(
   ]),
   settingsSection("Terminal", [
     settingsRow("Scrollback lines", optScrollback),
-  ]),
-  settingsSection("Agents", [
-    settingsRow("Standalone Codex", optCodexStandalone),
-    settingsRow("Codex integration", codexSetup),
-    settingsRow("Delivery check", codexHookCheck),
   ]),
   settingsSection("Statusbar", [
     settingsBlock("Visible segments", segBox),
@@ -3989,7 +3952,6 @@ function openSettings(): void {
   optCursorStyle.value = cfg.cursorStyle;
   optCursorBlink.checked = cfg.cursorBlink;
   optBell.value = cfg.bell;
-  optCodexStandalone.checked = cfg.codexStandalone;
   snorPromptHint.textContent = snorPromptPath || "snor-system.md (created on first use)";
   optSnorModel.value = cfg.snor.modelPath ?? "";
   optSnorServer.value = cfg.snor.serverPath ?? "";
@@ -4028,8 +3990,6 @@ function applyConfig(next: AppConfig): void {
 
 async function applySettings(): Promise<void> {
   const size = optFontSize.value.trim();
-  const wantStandalone = optCodexStandalone.checked;
-  const standaloneChanged = wantStandalone !== cfg.codexStandalone;
   cfg = {
     showSessions: optSessions.checked,
     fontSize: size === "" ? null : Math.max(6, Math.min(32, Math.floor(Number(size)) || 0)) || null,
@@ -4047,7 +4007,6 @@ async function applySettings(): Promise<void> {
     ),
     workspaceThemes: cfg.workspaceThemes,
     parkAfterMinutes: cfg.parkAfterMinutes,
-    codexStandalone: wantStandalone,
     snor: {
       ...cfg.snor,
       modelPath: optSnorModel.value.trim() || null,
@@ -4065,31 +4024,6 @@ async function applySettings(): Promise<void> {
   }
   applyConfig(cfg);
   closeSettings();
-  if (standaloneChanged && BACKEND) void applyCodexStandalone(wantStandalone);
-}
-
-/**
- * Keep Codex's own config in step with the setting. `codex resume` lines
- * carry the flag anyway, but `daemon_auto_start = false` is what makes a
- * `codex` the user starts in a tab standalone too.
- */
-async function applyCodexStandalone(enabled: boolean): Promise<void> {
-  try {
-    const result = await shellCall<{ path?: string; edit?: string }>("codex_standalone_set", {
-      enabled,
-    });
-    if (result?.edit === "conflict") {
-      window.alert(
-        `Codex already sets features.daemon_auto_start = true in ${
-          result.path ?? "~/.codex/config.toml"
-        }. muis left it unchanged; remove that line to make standalone mode apply to every Codex launch.\n\nmuis still adds --no-daemon when it resumes Codex tabs.`,
-      );
-    }
-  } catch (e) {
-    window.alert(
-      `Could not update the Codex config: ${String(e)}\n\nmuis will still add --no-daemon when it resumes Codex tabs, but a codex you start yourself keeps using the shared server.`,
-    );
-  }
 }
 
 settingsSave.addEventListener("click", () => void applySettings());
@@ -4822,19 +4756,39 @@ function noteAgentCommand(tabId: string, kind: "opencode" | "codex" | "claude"):
   const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === tabId));
   const tab = ws?.tabs.find((t) => t.id === tabId);
   if (!tab) return;
-  const keep = validSessionIdFor(kind, tab.agentSession);
-  if (tab.agentKind === kind && (keep || !tab.agentSession)) return;
-  tab.agentKind = kind;
-  if (!keep) {
-    delete tab.agentSession;
-    delete tab.agentSessionDir;
-    delete tab.agentTitle;
-  }
+  const cmd = commandTracker.state(tabId).lastCmd;
+  if (!bindStartedAgent(tab, kind, cmd)) return;
   reportDebugStage("agent-command", { tab: tabId, agent: kind });
   renderTabs();
   renderSessions();
   updateWindowTitle();
   scheduleSave();
+}
+
+/**
+ * Record which agent owns a tab after a submitted command line. Resuming a
+ * session keeps its exact id; launching the agent fresh (`codex`, `opencode`)
+ * starts a new chat and drops the old one. Codex binds its rollout when the
+ * first turn starts, so the OSC state handler captures the id then; a turn's
+ * `notify` payload remains the authoritative source.
+ */
+function bindStartedAgent(
+  tab: Tab,
+  kind: "opencode" | "codex" | "claude",
+  cmd: string | null | undefined,
+): boolean {
+  const resumed = isAgentResumeCommand(kind, cmd);
+  const keep = resumed && validSessionIdFor(kind, tab.agentSession);
+  const changed = tab.agentKind !== kind || (Boolean(tab.agentSession) && !keep);
+  if (changed) {
+    tab.agentKind = kind;
+    if (!keep) {
+      delete tab.agentSession;
+      delete tab.agentSessionDir;
+      delete tab.agentTitle;
+    }
+  }
+  return changed;
 }
 
 function finishCommand(tabId: string, exit: number | null): void {
@@ -5015,6 +4969,33 @@ function handleAgentSession(req: CliAgentSession): void {
       total: req.todo_total ?? known?.total ?? 0,
     });
   }
+  // Codex runs internal helper threads (thread titles, compaction) through
+  // the same notify hook. Those ids have no rollout on disk; latching one
+  // would make a restart resume a chat the user cannot see. Accept a codex
+  // id only when the rollout listing confirms it; a failed listing still
+  // latches, because then muis has no better source.
+  if (req.session && validSessionIdFor("codex", req.session)) {
+    void applyVerifiedCodexSession(req);
+    return;
+  }
+  applyAgentSessionNow(req);
+}
+
+async function applyVerifiedCodexSession(req: CliAgentSession): Promise<void> {
+  const sessions = await codexSessions(true);
+  if (sessions !== null && !sessions.some((s) => s.id === req.session)) {
+    reportDebugStage("codex-session-unknown", {
+      tab: req.tab_id,
+      session: req.session,
+    });
+    return;
+  }
+  applyAgentSessionNow(req);
+}
+
+function applyAgentSessionNow(req: CliAgentSession): void {
+  const tabId = req.tab_id;
+  if (!tabId) return;
   // A hook running inside the tab's own pty is authoritative about its cwd
   // (PowerShell may have moved), while the shared opencode server plugin is
   // not: its MUIS_TAB_ID can be stale, so its directory stays scoped.
@@ -5022,17 +5003,17 @@ function handleAgentSession(req: CliAgentSession): void {
   if (
     applyAgentReport(
       store.workspaces,
-      req.tab_id,
+      tabId,
       req.session,
       req.directory,
       req.agent,
       direct,
     ) !== "ignored"
   ) {
-    restoreChoices.delete(req.tab_id);
+    restoreChoices.delete(tabId);
     scheduleSave();
     if (req.session && validSessionIdFor("codex", req.session)) {
-      void refreshCodexTitle(req.tab_id, req.session);
+      void refreshCodexTitle(tabId, req.session);
     }
     renderTabs();
     updateWindowTitle();
@@ -5098,7 +5079,7 @@ function chooseRestoreChat(tab: Tab, choices: AgentSessionInfo[]): void {
   claimedCodexSessions.add(pick.id);
   scheduleSave();
   renderTabs();
-  void submitCommand(ws.id, tab.id, codexResume(pick.id, cfg.codexStandalone)).then((ok) => {
+  void submitCommand(ws.id, tab.id, codexResume(pick.id)).then((ok) => {
     if (ok) {
       doneTabs.mark(tab.id, "seen");
       renderSessions();
@@ -5512,6 +5493,54 @@ function noticeRestore(tab: Tab, message: string): void {
   reportDebugStage("restore-notice", { tab: tab.id, message });
 }
 
+/** In-flight fresh-Codex capture attempts, keyed by tab id. */
+const codexCaptures = new Map<string, number>();
+let codexCaptureSeq = 0;
+
+/**
+ * A Codex chat has no thread id until muis sees one. Codex writes its
+ * rollout when the first turn starts, so scan for it a few times and latch
+ * the exact id before that turn finishes. The turn's `notify` payload still
+ * wins if this guess was wrong. Bounded retries keep a slow start from
+ * spinning forever; a brand-new TUI with no prompt has nothing to bind.
+ */
+function scheduleCodexCapture(tabId: string): void {
+  const token = ++codexCaptureSeq;
+  codexCaptures.set(tabId, token);
+  void captureCodexSession(tabId, Date.now(), token);
+}
+
+async function captureCodexSession(tabId: string, launchedAt: number, token: number): Promise<void> {
+  for (const wait of [1200, 2400, 4200]) {
+    await delay(wait);
+    if (codexCaptures.get(tabId) !== token) return;
+    const ws = store.workspaces.find((w) => w.tabs.some((t) => t.id === tabId));
+    const tab = ws?.tabs.find((t) => t.id === tabId);
+    if (!tab || tab.agentKind !== "codex" || tab.agentSession) {
+      codexCaptures.delete(tabId);
+      return;
+    }
+    const sessions = await codexSessions(true);
+    if (!sessions) continue;
+    const id = pickNewCodexSession(sessions, tab.cwd, launchedAt, claimedCodexSessions);
+    if (!id) continue;
+    const known = sessions.find((s) => s.id === id);
+    tab.agentKind = "codex";
+    tab.agentSession = id;
+    if (known?.directory) tab.agentSessionDir = known.directory;
+    if (known?.title) tab.agentTitle = known.title;
+    claimedCodexSessions.add(id);
+    codexCaptures.delete(tabId);
+    reportDebugStage("codex-captured", { tab: tabId, session: id });
+    renderTabs();
+    renderSessions();
+    updateWindowTitle();
+    scheduleSave();
+    return;
+  }
+  codexCaptures.delete(tabId);
+}
+
 /** The resume line for a restored tab, or null when nothing can resume. */
 async function restoreCommandFor(tab: Tab): Promise<string | null> {
   const kind = agentKindOf(tab);
@@ -5529,7 +5558,7 @@ async function restoreCommandFor(tab: Tab): Promise<string | null> {
       if (known?.title) tab.agentTitle = known.title;
       else if (sessions) void refreshCodexTitle(tab.id, id);
       scheduleSave();
-      return codexResume(id, cfg.codexStandalone);
+      return codexResume(id);
     }
     if (plan.status === "deleted") {
       noticeRestore(
@@ -5556,7 +5585,7 @@ async function restoreCommandFor(tab: Tab): Promise<string | null> {
     if (sessions === null && !codexLastDirs.has(tab.cwd)) {
       codexLastDirs.add(tab.cwd);
       reportDebugStage("codex-resume-last", { cwd: tab.cwd });
-      return codexResumeLast(cfg.codexStandalone);
+      return codexResumeLast();
     }
     return null;
   }
@@ -5659,6 +5688,13 @@ async function init(): Promise<void> {
       await shellCall("install_opencode_plugin");
     } catch {
       /* plugin install is best-effort */
+    }
+    // Configure Codex the same way: notify hook + per-tab standalone mode.
+    // Idempotent; a foreign notify entry is left alone.
+    try {
+      await shellCall("codex_integration");
+    } catch {
+      /* codex may not be installed; the rest of muis works regardless */
     }
     try {
       const raw = await shellCall<string>("config_load");

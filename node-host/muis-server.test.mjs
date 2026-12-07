@@ -146,11 +146,13 @@ test("reports its identity without a token", async () => {
   assert.ok(!body.includes(token), "identity must not leak the run token");
 });
 
-test("the codex hook delivery check reaches the host", async () => {
-  const { status, body } = await http("POST", `/rpc/codex_hook_check?t=${token}`, "{}");
+test("automatic codex integration is a no-op in test mode", async () => {
+  const { status, body } = await http("POST", `/rpc/codex_integration?t=${token}`, "{}");
   assert.equal(status, 200);
   const result = JSON.parse(body);
-  assert.equal(result.ok, true, `hook check: ${body}`);
+  assert.equal(result.notifyEdit, "already");
+  assert.equal(result.standalone, "skipped");
+  assert.ok(!fs.existsSync(path.join(home, "codex", "config.toml")));
 });
 
 test("lists codex rollouts for resume", async () => {
@@ -160,18 +162,7 @@ test("lists codex rollouts for resume", async () => {
   assert.equal(sessions.length, 1);
   assert.equal(sessions[0].id, "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa");
   assert.equal(sessions[0].directory, "/home/user/project");
-});
-
-test("standalone Codex mode never edits the config in test mode", async () => {
-  const { status, body } = await http(
-    "POST",
-    `/rpc/codex_standalone_set?t=${token}`,
-    JSON.stringify({ enabled: true }),
-  );
-  assert.equal(status, 200);
-  const result = JSON.parse(body);
-  assert.equal(result.edit, "skipped");
-  assert.ok(!fs.existsSync(path.join(home, "codex", "config.toml")));
+  assert.ok(sessions[0].modified > 0);
 });
 
 test("test mode persists nothing", async () => {

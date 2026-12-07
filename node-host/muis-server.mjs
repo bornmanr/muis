@@ -28,7 +28,7 @@ import nodePty from "node-pty";
 import { WebSocketServer } from "ws";
 
 import { openBrowser } from "./open.mjs";
-import { setStandalone } from "./codex.mjs";
+import { ensureIntegration } from "./codex.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const IS_WIN = process.platform === "win32";
@@ -433,7 +433,7 @@ async function codexSessions() {
   files.sort((a, b) => b.modified - a.modified);
   const titles = await codexSessionTitles();
   const sessions = [];
-  for (const { file } of files.slice(0, 400)) {
+  for (const { file, modified } of files.slice(0, 400)) {
     const line = await firstLine(file);
     let id = "";
     let directory = "";
@@ -448,7 +448,7 @@ async function codexSessions() {
       /* truncated rollout: fall back to the name */
     }
     if (!UUID_RE.test(id)) id = rolloutId(file);
-    if (UUID_RE.test(id)) sessions.push({ id, title: titles.get(id) ?? "", directory });
+    if (UUID_RE.test(id)) sessions.push({ id, title: titles.get(id) ?? "", directory, modified });
   }
   return sessions;
 }
@@ -755,51 +755,28 @@ function codexHelperCommand(flags) {
 }
 
 /**
- * Opt-in Codex wiring. Only the legacy `notify` entry is written, and only
- * when the file has none: an existing hook (another notifier, a user script)
- * is never replaced. Lifecycle hooks are returned as directions because
- * their schema changes; the user can paste them next to `notify`.
- *
- * `notify` accepts a JSON array as TOML, so no TOML parser is needed.
+ * Configure Codex for muis automatically: the global `notify` hook (turn
+ * completions and exact thread ids) and standalone mode (each tab's hook
+ * inherits its own MUIS_TAB_ID). Idempotent; a foreign notify entry is never
+ * replaced, and no lifecycle hooks are installed (Codex requires a one-time
+ * trust review for those; its own OSC state reports make them unnecessary).
  */
-async function setupCodexHook() {
-  const file = path.join(codexHome(), "config.toml");
-  const existing = await readText(file);
-  const notify = codexHelperCommand(["--muis-notify", "--body", "done"]);
-  const hook = codexHelperCommand(["--muis-notify", "--hook"]);
-  const result = {
-    path: file,
-    notify,
-    hook,
-    hooks: {
-      SessionStart: hook,
-      UserPromptSubmit: hook,
-      Stop: hook,
-      SessionEnd: hook,
-    },
-    directions:
-      "Codex config: add notify = <notify> for turn completions, and the " +
-      "SessionStart/UserPromptSubmit/Stop/SessionEnd hook commands for exact " +
-      "thread binding. Existing hooks are left untouched; remove the line to undo.",
-  };
-  if (/^\s*notify\s*=/m.test(existing)) {
-    return { ...result, changed: false, reason: "notify is already configured" };
+async function installCodexIntegration(state) {
+  if (state.testmode) {
+    return {
+      path: path.join(codexHome(), "config.toml"),
+      notify: codexHelperCommand(["--muis-notify", "--body", "done"]),
+      notifyEdit: "already",
+      standalone: "skipped",
+    };
   }
-  const line = `notify = ${JSON.stringify(notify)}`;
-  // A bare key after a `[table]` header belongs to that table. Insert at the
-  // root, before the first header, so the hook actually applies.
-  const firstTable = existing.search(/^\s*\[/m);
-  const body = !existing
-    ? `${line}\n`
-    : firstTable < 0
-      ? `${existing.replace(/\s*$/, "")}\n${line}\n`
-      : `${existing.slice(0, firstTable).replace(/\s*$/, "")}\n${line}\n\n${existing.slice(firstTable)}`;
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  const temp = `${file}.${process.pid}.tmp`;
-  await fs.writeFile(temp, body, "utf8");
-  await fs.rename(temp, file);
-  log("info", `codex notify hook written to ${file}`);
-  return { ...result, changed: true };
+  const notify = codexHelperCommand(["--muis-notify", "--body", "done"]);
+  const result = await ensureIntegration(codexHome(), notify);
+  log(
+    "info",
+    `codex integration: notify ${result.notifyEdit}, standalone ${result.standalone} (${result.path})`,
+  );
+  return result;
 }
 
 /* --------------------------------- rpc --------------------------------- */
@@ -859,26 +836,8 @@ async function rpc(method, args, state) {
 
     case "codex_notify_command":
       return codexHelperCommand(["--muis-notify", "--body", "done"]);
-    case "codex_hook_setup":
-      return setupCodexHook();
-    case "codex_standalone_set": {
-      if (state.testmode) return { path: path.join(codexHome(), "config.toml"), edit: "skipped" };
-      return setStandalone(codexHome(), Boolean(args?.enabled));
-    }
-    case "codex_hook_check": {
-      if (!state.socketName) return { ok: false, code: null, stderr: "the host socket is not ready" };
-      const result = await runTool(
-        process.execPath,
-        [fileURLToPath(import.meta.url), "--muis-notify", "--check", "--socket", state.socketName],
-        { shell: false, timeout: 5000 },
-      );
-      return {
-        ok: result.ok,
-        code: result.ok ? 0 : 1,
-        stdout: result.stdout.trim(),
-        stderr: result.stderr.trim(),
-      };
-    }
+    case "codex_integration":
+      return installCodexIntegration(state);
 
     case "git_branch": {
       const cwd = args?.cwd;

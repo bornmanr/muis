@@ -126,3 +126,90 @@ export async function setStandalone(codexHome, enabled) {
   await fs.rename(temp, file);
   return { path: file, edit };
 }
+
+async function writeConfig(file, text) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const temp = `${file}.${process.pid}.tmp`;
+  await fs.writeFile(temp, text, "utf8");
+  await fs.rename(temp, file);
+}
+
+export const NOTIFY_MARKER = "# muis: codex notify hook";
+
+/**
+ * Apply or update muis's global `notify` entry in `text`.
+ *
+ * `notify` must sit at the root of `config.toml`; a bare key after a table
+ * header belongs to that table and never fires. The entry is inserted before
+ * the first header. A marked line is ours and is updated in place; any other
+ * notifier is reported as a conflict and left alone.
+ */
+export function editNotify(text, argv) {
+  const crlf = text.includes("\r\n");
+  const normalized = crlf ? text.replace(/\r\n/g, "\n") : text;
+  const lines = normalized.split("\n");
+  if (lines[lines.length - 1] === "") lines.pop();
+  const desired = `notify = ${JSON.stringify(argv)}`;
+  let section = null;
+  let firstTable = -1;
+  for (let i = 0; i < lines.length; i++) {
+    const header = headerOf(lines[i]);
+    if (header !== null) {
+      if (firstTable < 0) firstTable = i;
+      section = header;
+      continue;
+    }
+    if (lines[i].trim() === NOTIFY_MARKER) {
+      const next = lines[i + 1] ? keyValue(lines[i + 1]) : null;
+      const owned = next && next[0] === "notify" && section === null;
+      if (!owned) return { text, edit: "conflict" };
+      if (lines[i + 1].trim() === desired) return { text, edit: "already" };
+      lines[i + 1] = desired;
+      return { text: rebuild(lines, crlf), edit: "changed" };
+    }
+    if (section === null) {
+      const pair = keyValue(lines[i]);
+      if (pair && pair[0] === "notify") {
+        return lines[i].trim() === desired
+          ? { text, edit: "already" }
+          : { text, edit: "conflict" };
+      }
+    }
+  }
+  let at = firstTable < 0 ? lines.length : firstTable;
+  if (firstTable < 0 && lines.length && lines[lines.length - 1].trim() !== "") {
+    lines.push("");
+    at = lines.length;
+  }
+  lines.splice(at, 0, NOTIFY_MARKER, desired);
+  if (firstTable >= 0 && lines[at + 2].trim() !== "") lines.splice(at + 2, 0, "");
+  return { text: rebuild(lines, crlf), edit: "changed" };
+}
+
+/**
+ * One idempotent Codex setup pass: the notify hook (turn completions and
+ * exact thread ids) plus standalone mode (each tab's hook inherits its own
+ * MUIS_TAB_ID). A foreign notify entry is never replaced.
+ */
+export async function ensureIntegration(codexHome, argv) {
+  const file = path.join(codexHome, "config.toml");
+  const exists = await fs.stat(codexHome).then((s) => s.isDirectory()).catch(() => false);
+  if (!exists) {
+    return { path: file, notify: argv, notifyEdit: "already", standalone: "skipped" };
+  }
+  let text = "";
+  try {
+    text = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  const notified = editNotify(text, argv);
+  const standaloneEdit = editStandalone(notified.text, true);
+  if (standaloneEdit.text !== text) await writeConfig(file, standaloneEdit.text);
+  return {
+    path: file,
+    notify: argv,
+    notifyEdit: notified.edit,
+    standalone: standaloneEdit.edit,
+  };
+}

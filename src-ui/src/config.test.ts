@@ -17,7 +17,6 @@ describe("AppConfig", () => {
       bell: "none",
       statusbar: {},
       workspaceThemes: {},
-      codexStandalone: false,
       snor: {
         modelPath: null,
         serverPath: null,
@@ -31,11 +30,6 @@ describe("AppConfig", () => {
       parkAfterMinutes: 30,
     });
     expect(configFromJSON("")).toEqual(defaultConfig());
-  });
-
-  it("parses the opt-in standalone Codex toggle", () => {
-    expect(configFromJSON('{"codexStandalone":true}').codexStandalone).toBe(true);
-    expect(configFromJSON('{"codexStandalone":"yes"}').codexStandalone).toBe(false);
   });
 
   it("resolves per-workspace themes with a global fallback", () => {    const cfg = configFromJSON('{"theme":"nord","workspaceThemes":{"dev":"dracula"}}');
@@ -132,7 +126,6 @@ describe("AppConfig", () => {
       bell: "both",
       statusbar: { clock: false },
       workspaceThemes: { dev: "nord" },
-      codexStandalone: true,
       snor: {
         modelPath: "/models/qwen.gguf",
         serverPath: "/usr/bin/llama-server",

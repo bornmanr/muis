@@ -4,6 +4,7 @@
  *   OSC 0/2 ; title BEL|ST           -> window/tab title
  *   OSC 9 ; message BEL              -> desktop notification (iTerm2)
  *   OSC 777 ; notify ; title ; body  -> desktop notification (rxvt)
+ *   OSC 7501 ; state=... : app=...   -> agent lifecycle (Codex terminal integration)
  *   OSC 99 ; meta ; payload ST       -> desktop notification (kitty)
  * Everything else passes through untouched (xterm still gets the full
  * byte stream). Sequences split across output chunks are reassembled.
@@ -31,7 +32,9 @@ export type OscEvent =
   /** OSC 9;4 progress: 0 clear, 1 normal, 2 error, 3 indeterminate, 4 paused. */
   | { type: "progress"; state: number; percent: number | null }
   /** OSC 777 fallback for an agent too simple to run `muis-agent report`. */
-  | { type: "agent-state"; state: string }
+  | { type: "agent-state"; state: string; app?: string }
+  /** OSC 7501;state=clear: the agent's session is gone. */
+  | { type: "agent-clear" }
   | NotifyEvent;
 
 /** In-flight OSC 99 fragments, keyed by notification id. */
@@ -152,6 +155,26 @@ function parseOscBody(
     const body = parts.slice(2).join(";").trim();
     if (!body && !title) return null;
     return { type: "notify", title: title || null, body, source: "osc777" };
+  }
+  if (ps === "7501") {
+    // Codex's terminal integration: `state=working:app=codex`, with extra
+    // fields such as `kind=permission` on a blocked state. Trust-free and on
+    // by default, so the tab state matches Codex without any hook install.
+    const fields = new Map<string, string>();
+    for (const part of pt.split(":")) {
+      const at = part.indexOf("=");
+      if (at > 0) fields.set(part.slice(0, at).trim(), part.slice(at + 1).trim());
+    }
+    const raw = (fields.get("state") ?? "").toLowerCase();
+    if (!raw) return null;
+    if (raw === "clear") return { type: "agent-clear" };
+    // `waiting` is what Codex reports while an approval prompt is open.
+    const state =
+      raw === "waiting" ? "blocked" : raw === "blocked" ? "blocked" : raw;
+    const known = ["working", "blocked", "done", "idle"];
+    if (!known.includes(state)) return null;
+    const app = fields.get("app") || undefined;
+    return { type: "agent-state", state, ...(app ? { app } : {}) };
   }
   if (ps === "99") {
     return parseOsc99(pt, notifChunks);

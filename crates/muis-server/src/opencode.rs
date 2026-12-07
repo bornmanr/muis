@@ -21,6 +21,9 @@ pub struct AgentSession {
     /// The opencode project this session belongs to, across its worktrees.
     #[serde(rename = "projectId", default)]
     pub project_id: String,
+    /// Codex rollout mtime (ms since epoch); absent for opencode listings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<u64>,
 }
 
 const PLUGIN_FILE: &str = "muis.js";
@@ -214,6 +217,7 @@ pub fn parse_sessions(json: &str) -> Result<Vec<AgentSession>, String> {
             title: r.title,
             directory: r.directory,
             project_id: r.project_id,
+            modified: None,
         })
         .collect())
 }

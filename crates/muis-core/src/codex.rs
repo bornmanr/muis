@@ -22,11 +22,19 @@ use serde::Serialize;
 pub struct Session {
     pub id: String,
     pub directory: String,
+    /// The thread name Codex recorded, when it has one.
+    pub title: String,
+    /// Rollout modification time in milliseconds since the Unix epoch. The
+    /// frontend uses it to bind a fresh `codex` launch to the rollout it
+    /// just created, before the first turn completes.
+    pub modified_ms: u64,
 }
 
 /// Comment muis writes above the key it manages, so disabling standalone
 /// mode only removes what muis added.
 pub const STANDALONE_MARKER: &str = "# muis: standalone Codex mode";
+/// Comment muis writes above the global `notify` entry it manages.
+pub const NOTIFY_MARKER: &str = "# muis: codex notify hook";
 /// Codex's feature flag for the shared `app-server` daemon (0.157+).
 const STANDALONE_KEY: &str = "daemon_auto_start";
 /// The same key spelled as a dotted root key.
@@ -44,8 +52,30 @@ pub enum StandaloneEdit {
     AlreadyOff,
     /// The user explicitly set `daemon_auto_start = true`; left untouched.
     Conflict,
-    /// Test mode: the edit was computed but not written.
+    /// Nothing was written (test mode, or no Codex home on this machine).
     Skipped,
+}
+
+/// Result of applying [`edit_notify`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum NotifyEdit {
+    /// The notify entry changed and must be written back.
+    Changed,
+    /// The entry already points at muis's helper.
+    Already,
+    /// A different notifier owns `notify`; it was left untouched.
+    Conflict,
+}
+
+/// What one automatic Codex integration pass did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Integration {
+    pub path: String,
+    /// The argv muis writes to `notify`.
+    pub notify: Vec<String>,
+    pub notify_edit: NotifyEdit,
+    pub standalone: StandaloneEdit,
 }
 
 /// `$CODEX_HOME/config.toml` (`~/.codex/config.toml` by default).
@@ -89,6 +119,127 @@ pub fn set_standalone(enabled: bool) -> Result<StandaloneEdit, String> {
     fs::write(&temp, next).map_err(|e| format!("could not write {}: {e}", temp.display()))?;
     fs::rename(&temp, &path).map_err(|e| format!("could not replace {}: {e}", path.display()))?;
     Ok(edit)
+}
+
+/// Serialize muis's helper argv as the TOML array Codex execs directly.
+fn notify_line(argv: &[String]) -> String {
+    let json = serde_json::to_string(argv).unwrap_or_else(|_| "[]".into());
+    format!("notify = {json}")
+}
+
+/// Apply or update muis's global `notify` entry in `text`.
+///
+/// `notify` must live at the root of `config.toml`; a bare key after a
+/// `[table]` header belongs to that table and Codex ignores it (or fails to
+/// parse it). The entry is inserted before the first table header. An
+/// existing marker identifies muis's line, so it can be updated in place;
+/// any other `notify` owner is reported as a conflict and left alone.
+pub fn edit_notify(text: &str, argv: &[String]) -> (String, NotifyEdit) {
+    let crlf = text.contains("\r\n");
+    let normalized = if crlf {
+        text.replace("\r\n", "\n")
+    } else {
+        text.to_string()
+    };
+    let mut lines: Vec<String> = normalized.split('\n').map(str::to_string).collect();
+    if lines.last().is_some_and(|line| line.is_empty()) {
+        lines.pop();
+    }
+    let desired = notify_line(argv);
+    let mut section: Option<String> = None;
+    let mut first_table: Option<usize> = None;
+    let mut i = 0;
+    while i < lines.len() {
+        if let Some(name) = header_of(&lines[i]) {
+            if first_table.is_none() {
+                first_table = Some(i);
+            }
+            section = Some(name.to_string());
+            i += 1;
+            continue;
+        }
+        let marker = lines[i].trim() == NOTIFY_MARKER;
+        if marker {
+            let owned = lines
+                .get(i + 1)
+                .and_then(|next| key_value(next))
+                .is_some_and(|(key, _)| key == "notify" && section.is_none());
+            if !owned {
+                // Someone edited around our marker: never delete their work.
+                return (text.to_string(), NotifyEdit::Conflict);
+            }
+            if lines[i + 1].trim() == desired {
+                return (text.to_string(), NotifyEdit::Already);
+            }
+            lines[i + 1] = desired;
+            return (rebuild(&lines, crlf), NotifyEdit::Changed);
+        }
+        if section.is_none() {
+            if let Some((key, _)) = key_value(&lines[i]) {
+                if key == "notify" {
+                    return if lines[i].trim() == desired {
+                        (text.to_string(), NotifyEdit::Already)
+                    } else {
+                        (text.to_string(), NotifyEdit::Conflict)
+                    };
+                }
+            }
+        }
+        i += 1;
+    }
+    let at = first_table.unwrap_or(lines.len());
+    if at == lines.len() && lines.last().is_some_and(|line| !line.trim().is_empty()) {
+        lines.push(String::new());
+    }
+    let at = first_table.unwrap_or(lines.len());
+    lines.insert(at, desired);
+    lines.insert(at, NOTIFY_MARKER.to_string());
+    if first_table.is_some() && !lines[at + 2].trim().is_empty() {
+        lines.insert(at + 2, String::new());
+    }
+    (rebuild(&lines, crlf), NotifyEdit::Changed)
+}
+
+/// Configure Codex for muis in one idempotent pass: write the global
+/// `notify` hook (turn completions and exact thread ids) and disable the
+/// shared app-server daemon, so every tab's hook inherits that tab's
+/// `MUIS_TAB_ID`. Existing foreign settings are never overwritten.
+pub fn ensure_integration(argv: &[String]) -> Result<Integration, String> {
+    let path = config_path().ok_or("no CODEX_HOME, HOME, or USERPROFILE")?;
+    if let Some(dir) = path.parent() {
+        if !dir.is_dir() {
+            // No Codex on this machine; do not create a home just to hook it.
+            return Ok(Integration {
+                path: path.display().to_string(),
+                notify: argv.to_vec(),
+                notify_edit: NotifyEdit::Already,
+                standalone: StandaloneEdit::Skipped,
+            });
+        }
+    }
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("could not read {}: {e}", path.display())),
+    };
+    let (with_notify, notify_edit) = edit_notify(&text, argv);
+    let (next, standalone) = edit_standalone(&with_notify, true);
+    if next != text {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("could not create {}: {e}", parent.display()))?;
+        }
+        let temp = path.with_extension("toml.muis-tmp");
+        fs::write(&temp, &next).map_err(|e| format!("could not write {}: {e}", temp.display()))?;
+        fs::rename(&temp, &path)
+            .map_err(|e| format!("could not replace {}: {e}", path.display()))?;
+    }
+    Ok(Integration {
+        path: path.display().to_string(),
+        notify: argv.to_vec(),
+        notify_edit,
+        standalone,
+    })
 }
 
 fn edit_on(lines: &[&str], original: &str, crlf: bool) -> (String, StandaloneEdit) {
@@ -215,6 +366,7 @@ pub fn list_sessions(limit: usize) -> Vec<Session> {
     let Some(root) = home().map(|home| home.join("sessions")) else {
         return Vec::new();
     };
+    let titles = thread_titles();
     let mut files = Vec::new();
     collect(&root, &mut files, 0);
     // Newest file first: that is the order the restore resolver wants.
@@ -222,8 +374,50 @@ pub fn list_sessions(limit: usize) -> Vec<Session> {
     files.truncate(limit.max(1));
     files
         .into_iter()
-        .filter_map(|(_, path)| read_session(&path))
+        .filter_map(|(modified, path)| {
+            let mut session = read_session(&path)?;
+            session.modified_ms = modified
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
+                .unwrap_or(0);
+            session.title = titles.get(&session.id).cloned().unwrap_or_default();
+            Some(session)
+        })
         .collect()
+}
+
+/// Codex's own thread names. `session_index.jsonl` is append-only and a
+/// later line for the same id wins, which is how a rename shows up.
+fn thread_titles() -> std::collections::HashMap<String, String> {
+    use std::collections::HashMap;
+    let mut titles = HashMap::new();
+    let Some(file) = home().map(|home| home.join("session_index.jsonl")) else {
+        return titles;
+    };
+    let Ok(text) = fs::read_to_string(file) else {
+        return titles;
+    };
+    for line in text.lines() {
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            // One malformed line must not hide the rest of the index.
+            continue;
+        };
+        let id = value
+            .get("id")
+            .or_else(|| value.get("thread_id"))
+            .or_else(|| value.get("session_id"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let title = value
+            .get("thread_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if valid_session_id(id) && !title.is_empty() {
+            titles.insert(id.to_string(), title.to_string());
+        }
+    }
+    titles
 }
 
 /// True for the ids muis is willing to write into a shell.
@@ -278,7 +472,9 @@ fn read_session(path: &Path) -> Option<Session> {
     let file = File::open(path).ok()?;
     let mut line = String::new();
     BufReader::new(file).read_line(&mut line).ok()?;
-    if let Some(session) = parse_session_meta(&line) {
+    if let Some(mut session) = parse_session_meta(&line) {
+        session.title = String::new();
+        session.modified_ms = 0;
         return Some(session);
     }
     // A truncated or older rollout may not have a usable first line; the
@@ -287,6 +483,8 @@ fn read_session(path: &Path) -> Option<Session> {
     id_from_filename(path).map(|id| Session {
         id,
         directory: String::new(),
+        title: String::new(),
+        modified_ms: 0,
     })
 }
 
@@ -306,7 +504,12 @@ pub fn parse_session_meta(line: &str) -> Option<Session> {
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    Some(Session { id, directory })
+    Some(Session {
+        id,
+        directory,
+        title: String::new(),
+        modified_ms: 0,
+    })
 }
 
 /// `rollout-2026-01-01T00-00-00-<uuid>.jsonl` -> `<uuid>`.
@@ -338,6 +541,8 @@ mod tests {
             Some(Session {
                 id: "01a120a6-e4a2-7440-ac83-f3bbbc58f4fa".into(),
                 directory: "/home/me/project".into(),
+                title: String::new(),
+                modified_ms: 0,
             })
         );
         assert!(parse_session_meta(r#"{"type":"event_msg"}"#).is_none());
@@ -432,5 +637,62 @@ mod tests {
         assert_eq!(edit, StandaloneEdit::Changed);
         assert!(after.contains("\r\n[features]\r\n# muis: standalone Codex mode\r\n"));
         assert!(!after.replace("\r\n", "").contains('\n'));
+    }
+
+    fn helper() -> Vec<String> {
+        vec![
+            "/usr/bin/muis-notify".into(),
+            "--body".into(),
+            "done".into(),
+        ]
+    }
+
+    #[test]
+    fn notify_is_inserted_at_the_root_before_the_first_table() {
+        // A bare key after `[tui]` would belong to that table and never fire.
+        let before = "[tui]\nscreen_reader_detection_done = true\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n";
+        let (after, edit) = edit_notify(before, &helper());
+        assert_eq!(edit, NotifyEdit::Changed);
+        assert_eq!(
+            after,
+            "# muis: codex notify hook\nnotify = [\"/usr/bin/muis-notify\",\"--body\",\"done\"]\n\n[tui]\nscreen_reader_detection_done = true\n\n[projects.\"/x\"]\ntrust_level = \"trusted\"\n"
+        );
+        // A second pass is a no-op.
+        assert_eq!(
+            edit_notify(&after, &helper()),
+            (after.clone(), NotifyEdit::Already)
+        );
+    }
+
+    #[test]
+    fn a_foreign_notify_entry_is_never_replaced() {
+        let before = "notify = [\"/usr/bin/other\"]\n";
+        assert_eq!(
+            edit_notify(before, &helper()),
+            (before.to_string(), NotifyEdit::Conflict)
+        );
+    }
+
+    #[test]
+    fn the_marked_notify_entry_is_updated_in_place() {
+        let before = "# muis: codex notify hook\nnotify = [\"/old/muis-notify\",\"--body\",\"done\"]\n\n[tui]\n";
+        let (after, edit) = edit_notify(before, &helper());
+        assert_eq!(edit, NotifyEdit::Changed);
+        assert_eq!(
+            after,
+            "# muis: codex notify hook\nnotify = [\"/usr/bin/muis-notify\",\"--body\",\"done\"]\n\n[tui]\n"
+        );
+    }
+
+    #[test]
+    fn an_empty_config_gets_both_notify_and_standalone() {
+        let (with_notify, notify_edit) = edit_notify("", &helper());
+        assert_eq!(notify_edit, NotifyEdit::Changed);
+        let (after, standalone) = edit_standalone(&with_notify, true);
+        assert_eq!(standalone, StandaloneEdit::Changed);
+        assert_eq!(
+            after,
+            "# muis: codex notify hook\nnotify = [\"/usr/bin/muis-notify\",\"--body\",\"done\"]\n\n[features]\n# muis: standalone Codex mode\ndaemon_auto_start = false\n"
+        );
     }
 }

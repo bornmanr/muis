@@ -78,6 +78,16 @@ export class AgentStateTracker {
   }
 
   /**
+   * Refresh the clock of a live `working` report. Agents that report state
+   * only at transitions (Codex) still paint output while a turn runs, so
+   * any pty activity is proof the tab is not silently stuck.
+   */
+  touch(tabId: string, now: number): void {
+    const report = this.reports.get(tabId);
+    if (report?.state === "working") report.at = now;
+  }
+
+  /**
    * Demote every stale `working` report to `idle` in place. Returns true
    * when something changed, so the one-second tick can skip rendering.
    */
