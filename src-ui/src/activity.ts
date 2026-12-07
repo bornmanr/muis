@@ -32,6 +32,27 @@ export function anyTabBusy(state: ActivityState, tabIds: string[], now: number):
   return tabIds.some((id) => isTabBusy(state, id, now));
 }
 
+/**
+ * The pty accepted a fresh spawn. Whatever an old pty's exit frame said, the
+ * tab has a live process again, so the "done"/exited mark is wrong. Returns
+ * true when a stale mark was cleared.
+ */
+export function noteSpawned(state: ActivityState, tabId: string, now: number): boolean {
+  state.spawnedAt.set(tabId, now);
+  return state.exited.delete(tabId);
+}
+
+/**
+ * The pty produced output, which is proof it is alive. A stale exit frame
+ * can arrive after a respawn (the old process really did exit); the next
+ * byte of output clears the mark instead of leaving a live tab labelled
+ * "done" forever. Returns true when the mark was cleared.
+ */
+export function noteOutput(state: ActivityState, tabId: string, now: number): boolean {
+  state.lastOutputAt.set(tabId, now);
+  return state.exited.delete(tabId);
+}
+
 export function forgetTab(state: ActivityState, tabId: string): void {
   state.lastOutputAt.delete(tabId);
   state.exited.delete(tabId);
