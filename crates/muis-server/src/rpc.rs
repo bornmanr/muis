@@ -36,6 +36,15 @@ fn arg_usize(args: &Value, names: &[&str]) -> Option<usize> {
     arg(args, names).and_then(Value::as_u64).map(|n| n as usize)
 }
 
+/// The notify helper Codex should exec: this server binary in its hidden
+/// `--muis-notify` mode, so a single-file install needs no sidecar.
+fn codex_notify_argv() -> Vec<String> {
+    let exe = std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "muis-server".to_string());
+    vec![exe, "--muis-notify".into(), "--body".into(), "done".into()]
+}
+
 /// Dispatch one command. Errors become HTTP 500 with the message as the body,
 /// which is exactly what a rejected Tauri `invoke` looks like to the UI.
 pub async fn dispatch(ctx: Ctx, method: &str, args: &Value) -> Result<Value, String> {
@@ -168,9 +177,10 @@ pub async fn dispatch(ctx: Ctx, method: &str, args: &Value) -> Result<Value, Str
                     .into_iter()
                     .map(|s| opencode::AgentSession {
                         id: s.id,
-                        title: String::new(),
+                        title: s.title,
                         directory: s.directory,
                         project_id: String::new(),
+                        modified: Some(s.modified_ms),
                     })
                     .collect::<Vec<_>>()
             })
@@ -179,19 +189,23 @@ pub async fn dispatch(ctx: Ctx, method: &str, args: &Value) -> Result<Value, Str
             Ok(serde_json::to_value(sessions).map_err(|e| e.to_string())?)
         }
 
-        "codex_standalone_set" => {
-            let enabled = arg(args, &["enabled"])
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
+        "codex_integration" => {
+            let argv = codex_notify_argv();
             if ctx.test_mode {
-                return Ok(json!("skipped"));
+                return Ok(serde_json::to_value(muis_core::codex::Integration {
+                    path: String::new(),
+                    notify: argv,
+                    notify_edit: muis_core::codex::NotifyEdit::Already,
+                    standalone: muis_core::codex::StandaloneEdit::Skipped,
+                })
+                .map_err(|e| e.to_string())?);
             }
-            let edit =
-                tokio::task::spawn_blocking(move || muis_core::codex::set_standalone(enabled))
+            let result =
+                tokio::task::spawn_blocking(move || muis_core::codex::ensure_integration(&argv))
                     .await
                     .map_err(|e| e.to_string())?
                     .map_err(|e| e)?;
-            Ok(serde_json::to_value(edit).map_err(|e| e.to_string())?)
+            Ok(serde_json::to_value(result).map_err(|e| e.to_string())?)
         }
 
         "install_opencode_plugin" => {

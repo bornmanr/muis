@@ -17,6 +17,8 @@ export interface AgentSessionInfo {
   directory: string;
   /** opencode's project id; absent for non-opencode listings. */
   projectId?: string;
+  /** Codex rollout mtime (ms since epoch); absent for opencode listings. */
+  modified?: number;
 }
 
 /** Agents muis can resume exactly. */
@@ -394,13 +396,16 @@ export function opencodeResume(id: string): string {
 }
 
 /** The command that resumes one exact codex session. */
-export function codexResume(id: string, standalone = false): string {
-  return standalone ? `codex --no-daemon resume ${id}` : `codex resume ${id}`;
+export function codexResume(id: string): string {
+  // muis writes `daemon_auto_start = false` into Codex's config, but the
+  // explicit flag keeps per-tab binding correct even if the user chose the
+  // shared daemon (where hooks inherit another tab's MUIS_TAB_ID).
+  return `codex --no-daemon resume ${id}`;
 }
 
 /** The fallback when the tab has no latched id yet. */
-export function codexResumeLast(standalone = false): string {
-  return standalone ? "codex --no-daemon resume --last" : "codex resume --last";
+export function codexResumeLast(): string {
+  return "codex --no-daemon resume --last";
 }
 
 /**
@@ -415,6 +420,24 @@ export function isInjectedResume(
   const a = injected?.trim();
   const b = cmd?.trim();
   return !!a && a === b;
+}
+
+/**
+ * True when a submitted command resumes an existing agent session rather
+ * than starting a new one. Inside an agent tab, `codex` opens a brand-new
+ * chat: the old latched id must go, or a restart would resume the previous
+ * conversation instead of the one on screen.
+ */
+export function isAgentResumeCommand(
+  kind: AgentKind,
+  cmd: string | null | undefined,
+): boolean {
+  if (!cmd) return false;
+  const words = splitCommandLine(cmd).map((word) => word.toLowerCase());
+  if (kind === "codex") return words.includes("resume");
+  if (kind === "opencode") return words.includes("--session") || words.includes("-s");
+  if (kind === "claude") return words.includes("--resume") || words.includes("-r");
+  return false;
 }
 
 /**
@@ -435,6 +458,31 @@ export function pickCodexSession(
     if (dirsCompatible(s.directory, cwd)) return s.id;
   }
   return null;
+}
+
+/**
+ * The rollout a fresh Codex chat just created in `cwd`: the newest unclaimed
+ * same-directory session modified at or after the launch marker.
+ *
+ * Codex writes the rollout when the first turn starts, so this binds an exact
+ * thread id as soon as there is a chat to resume, before that turn finishes.
+ * When several tabs in one folder start together the newest wins; a later
+ * `notify` payload corrects any mistaken guess. `null` means no fresh rollout
+ * was found yet (for example, a brand-new TUI with no prompt submitted).
+ */
+export function pickNewCodexSession(
+  sessions: AgentSessionInfo[],
+  cwd: string,
+  launchedAt: number,
+  claimed: ReadonlySet<string> = new Set(),
+): string | null {
+  // File mtimes and the frontend clock can disagree by a second or two.
+  const since = launchedAt - 2000;
+  const fresh = sessions
+    .filter((s) => isUuidSessionId(s.id) && !claimed.has(s.id))
+    .filter((s) => sameDir(s.directory, cwd) && (s.modified ?? 0) >= since)
+    .sort((a, b) => (b.modified ?? 0) - (a.modified ?? 0));
+  return fresh[0]?.id ?? null;
 }
 
 /**

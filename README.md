@@ -156,40 +156,26 @@ Flags pass through: `npm start -- --testmode`, `--no-open`, `--port 0`,
 `%LOCALAPPDATA%\muis\logs`; set `MUIS_HOME`, or drop a `muis.portable` file in
 `node-host\`, to keep everything in one deletable folder.
 
-Notifications and tab labels work without shell support: the Codex hook points
-at the host (`%USERPROFILE%\.codex\config.toml`):
+Codex needs no setup: on first launch muis writes a marked `notify` entry at
+the root of `~/.codex/config.toml` (before any `[table]`, where Codex actually
+reads it) and sets `features.daemon_auto_start = false` so each tab's hook
+inherits its own `MUIS_TAB_ID`. Both edits are idempotent. A `notify` owned by
+another tool is never replaced: remove that line first if you want muis to take
+it over. Delete the `# muis: codex notify hook` pair to opt out; the next launch
+re-adds it.
 
-```toml
-notify = ["node", "C:\\Repos\\muis\\node-host\\muis-server.mjs", "--muis-notify", "--body", "done"]
-```
+The payload carries Codex's `thread-id`, so a tab resumes that exact chat with
+`codex --no-daemon resume <id>` after muis restarts. A tab also latches the
+rollout Codex writes when its first turn starts, so a restart mid-turn still
+resumes. Tabs that never reported an id fall back to the newest rollout in the
+same folder, and two tabs in one folder never share a chat. For a manual/package
+install, `muis --notify-command` still prints the exact argv muis uses.
 
-Use `node` plus the script path, not `muis-notify.cmd`: Codex starts the hook
-itself, without a shell, and Windows cannot start a `.cmd` that way. For an
-npm install, run `muis --notify-command` and paste its output into
-`notify`; it prints the current absolute script path.
-
-The hook also carries Codex's `thread-id`, so a tab that ran Codex resumes
-that exact chat with `codex resume <id>` after muis restarts. Tabs that never
-finished a turn fall back to the newest rollout in the same folder. opencode
-tabs keep resuming through the TUI plugin.
-
-Settings → Agents → **Set up Codex notify hook** writes the same entry without
-replacing an existing `notify` line, and shows the lifecycle hook argv. Those
-hooks run with JSON on stdin, so add `--hook` to the helper; they bind a brand
-new or resumed thread before its first completed turn. Two tabs in the same
-folder are never given the same chat: saved ids are reserved, and when several
-unclaimed chats match, clicking the tab asks which one to resume.
-
-Codex 0.157+ runs every TUI through one shared `app-server` daemon per
-`CODEX_HOME`. That daemon inherits the environment of the tab that started it,
-so lifecycle hooks can report the right `thread-id` with the wrong
-`MUIS_TAB_ID`: several chats in one folder then reopen through the chat picker
-instead of their own tab. Settings → Agents → **Standalone Codex** is the
-opt-in fix. It adds `--no-daemon` to every `codex resume` line muis types, and
-writes a marked `daemon_auto_start = false` into Codex's own
-`~/.codex/config.toml` so a `codex` you start yourself is standalone too. Turn
-it off to restore the shared server (useful when Codex work should keep going
-after the terminal detaches); muis removes only the key it wrote.
+Codex 0.174 also reports its own lifecycle through
+`OSC 7501;state=working|done|waiting|clear:app=codex`, so the tab chip is live
+(working / needs you / done) with no hook install and no trust prompt. `waiting`
+is an approval prompt; muis shows it as "needs you". Older Codex versions still
+get turn-completion notifications from `notify`.
 
 ### Rust host
 
@@ -380,11 +366,12 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
   [--model NAME] [--session ses_ID] [--resumed]` tells the tab what the agent
   is doing. `blocked` is the state that cannot be inferred from output — it
   puts the tab's chip in "needs you" instead of "waiting". A hookless agent
-  emits the same state with `OSC 777;muis-state;<state>`. `--resumed` marks a
+  emits the same state with `OSC 777;muis-state;<state>`; Codex uses its own
+  `OSC 7501;state=...` channel. `--resumed` marks a
   `working` report as the user picking the work back up, which is what clears
   a needs-you mark; a background execution reports `working` without it and
   leaves the mark alone. muis installs the report calls in its opencode
-  plugin; Claude/Codex hooks call the CLI directly.
+  plugin; Codex needs no install at all.
 - Progress: `OSC 9;4;<state>;<percent>` (Windows Terminal / WezTerm / kitty)
   draws a thin bar on the tab: 0 clears, 1 normal, 2 error, 3 indeterminate.
 - Browser pane: Ctrl+Shift+B (or the split-window button next to the

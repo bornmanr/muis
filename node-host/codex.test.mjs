@@ -4,7 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { editStandalone, setStandalone } from "./codex.mjs";
+import { editNotify, editStandalone, ensureIntegration, setStandalone } from "./codex.mjs";
+
+const HELPER = ["/usr/bin/muis-notify", "--body", "done"];
 
 test("writes into an existing features table", () => {
   const before =
@@ -71,4 +73,53 @@ test("setStandalone creates and removes the key on disk", async () => {
   assert.equal(off.edit, "changed");
   assert.equal(await fs.readFile(file, "utf8"), "[features]\n");
   await fs.rm(home, { recursive: true, force: true });
+});
+
+test("notify is inserted at the root before the first table", () => {
+  const before =
+    '[tui]\nscreen_reader_detection_done = true\n\n[projects."/x"]\ntrust_level = "trusted"\n';
+  const { text, edit } = editNotify(before, HELPER);
+  assert.equal(edit, "changed");
+  assert.equal(
+    text,
+    '# muis: codex notify hook\nnotify = ["/usr/bin/muis-notify","--body","done"]\n\n[tui]\nscreen_reader_detection_done = true\n\n[projects."/x"]\ntrust_level = "trusted"\n',
+  );
+  assert.deepEqual(editNotify(text, HELPER), { text, edit: "already" });
+});
+
+test("a foreign notify entry is never replaced", () => {
+  const before = 'notify = ["/usr/bin/other"]\n';
+  assert.deepEqual(editNotify(before, HELPER), { text: before, edit: "conflict" });
+});
+
+test("the marked notify entry is updated in place", () => {
+  const before =
+    '# muis: codex notify hook\nnotify = ["/old/muis-notify","--body","done"]\n\n[tui]\n';
+  const { text, edit } = editNotify(before, HELPER);
+  assert.equal(edit, "changed");
+  assert.equal(
+    text,
+    '# muis: codex notify hook\nnotify = ["/usr/bin/muis-notify","--body","done"]\n\n[tui]\n',
+  );
+});
+
+test("ensureIntegration writes notify and standalone together", async () => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "muis-codex-int-"));
+  const result = await ensureIntegration(home, HELPER);
+  assert.equal(result.notifyEdit, "changed");
+  assert.equal(result.standalone, "changed");
+  const text = await fs.readFile(path.join(home, "config.toml"), "utf8");
+  assert.match(text, /^# muis: codex notify hook\nnotify = /);
+  assert.match(text, /\[features\]\n# muis: standalone Codex mode\ndaemon_auto_start = false/);
+  const again = await ensureIntegration(home, HELPER);
+  assert.equal(again.notifyEdit, "already");
+  assert.equal(again.standalone, "already-on");
+  await fs.rm(home, { recursive: true, force: true });
+});
+
+test("a missing codex home is left alone", async () => {
+  const home = path.join(os.tmpdir(), `muis-no-codex-${process.pid}-${Date.now()}`);
+  const result = await ensureIntegration(home, HELPER);
+  assert.equal(result.standalone, "skipped");
+  await assert.rejects(fs.stat(path.join(home, "config.toml")));
 });
