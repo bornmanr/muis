@@ -1,12 +1,12 @@
-// muis-plugin v11
+// muis-plugin v12
 // muis opencode server plugin: notify muis when a turn finishes or when
 // opencode pauses for input, so the tab gets the waiting mark + toast, and
 // report the exact session id as a fallback when the TUI plugin is
 // unavailable.
 //
 // It also reports the other direction: an admitted prompt, a replied
-// permission, or a replied form mean opencode picked the work back up, so
-// muis clears the tab's waiting mark. The mark therefore survives merely
+// permission, or a replied/cancelled form mean opencode picked the work back
+// up, so muis clears the tab's waiting mark. The mark therefore survives merely
 // looking at the tab and only goes when the user replies or the tab closes.
 //
 // The `muis_open_url` tool lets the agent show a preview in muis's browser
@@ -50,7 +50,7 @@ import { spawn } from "node:child_process";
 
 /** Events this plugin keeps state for or turns into notifications. */
 /** Events that mean the user answered and the agent is working again. */
-const REPLY_EVENTS = ["permission.replied", "permission.rejected", "form.replied"];
+const REPLY_EVENTS = ["permission.replied", "form.replied", "form.cancelled"];
 
 /**
  * How often an active execution re-reports `working`. muis expires an
@@ -72,9 +72,9 @@ export const SESSION_EVENTS = [
   "session.step.started",
   "form.created",
   "form.replied",
+  "form.cancelled",
   "permission.asked",
   "permission.replied",
-  "permission.rejected",
   "todo.updated",
 ];
 
@@ -432,8 +432,9 @@ export function createMuisPlugin({ reportAgent, notify, reportState = reportAgen
         return;
       }
 
-      // The user answered: the tab is no longer waiting on them, and the
-      // paused execution carries on.
+      // The user settled the ask: replied to it, or cancelled/dismissed the
+      // form. Either way the tab is no longer waiting, and the paused
+      // execution carries on.
       if (REPLY_EVENTS.includes(type)) {
         const id = data.sessionID;
         if (typeof id === "string") {

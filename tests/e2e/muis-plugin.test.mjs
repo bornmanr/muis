@@ -57,9 +57,9 @@ test("default export is a V2 definition opencode can load", () => {
     "session.step.started",
     "form.created",
     "form.replied",
+    "form.cancelled",
     "permission.asked",
     "permission.replied",
-    "permission.rejected",
     "todo.updated",
   ]);
 });
@@ -211,14 +211,19 @@ test("notifications carry the session so muis can find the tab", () => {
   assert.match(calls.join("\n"), /--session ses_route/);
 });
 
-test("answering a permission or a form clears the waiting mark", () => {
+test("answering, rejecting or cancelling a prompt clears the waiting mark", () => {
   const { plugin, calls } = harness();
   calls.length = 0;
+  // A rejected permission is a `permission.replied` on opencode 2.3; a form
+  // can be replied to or dismissed.
   plugin.event({ type: "permission.replied", data: { sessionID: "ses_perm" } });
   plugin.event({ type: "form.replied", data: { sessionID: "ses_form" } });
+  plugin.event({ type: "form.cancelled", data: { id: "frm_1", sessionID: "ses_form" } });
   assert.deepEqual(calls, [
     "state report working --agent opencode --resumed --session ses_perm",
     "notify --running --session ses_perm",
+    "state report working --agent opencode --resumed --session ses_form",
+    "notify --running --session ses_form",
     "state report working --agent opencode --resumed --session ses_form",
     "notify --running --session ses_form",
   ]);
@@ -394,8 +399,11 @@ test("alert contract: every alert is session-routed and every reply clears", () 
       state: /^state report working --agent opencode --resumed --session ses_c$/,
     },
     {
-      name: "permission rejected",
-      event: { type: "permission.rejected", data: { sessionID: "ses_c" } },
+      // opencode 2.3 publishes `form.cancelled`, not `permission.rejected`
+      // (a rejection arrives as `permission.replied`). A dismissed form must
+      // settle the tab the same way a reply does.
+      name: "form cancelled",
+      event: { type: "form.cancelled", data: { id: "frm_1", sessionID: "ses_c" } },
       want: /^notify --running --session ses_c$/,
       state: /^state report working --agent opencode --resumed --session ses_c$/,
     },
