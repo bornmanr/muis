@@ -25,7 +25,7 @@ import { WorkerClient, type Transport } from "./worker";
 import { SearchController } from "./search";
 import { SidePanelRegistry } from "./panels";
 import { buildSessionsCard, buildSnorContext, describeSnorStep, formatBytes, parseSnorHistory, parseSnorPlan, parseSnorSlash, planSnorRequest, scrubSecrets, serializeSnorHistory, snorModelName, snorStateLabel, snorWaitDecision, type SnorStep, type SnorTurn } from "./snor";
-import { newActivityState, isTabBusy, anyTabBusy, forgetTab } from "./activity";
+import { newActivityState, isTabBusy, anyTabBusy, forgetTab, noteOutput, noteSpawned } from "./activity";
 import { OscParser, type NotifyEvent } from "./osc";
 import { CommandTracker, tabLabel as tabLabelOf } from "./commandbar";
 import { shouldToastOnFinish } from "./finish";
@@ -982,9 +982,18 @@ function retryTabPty(tab: Tab): void {
   spawnTabPty(ws.id, tab, view.term);
 }
 
+/**
+ * Which pty generation a tab is on. A respawn increments it, so frames from
+ * the previous process can never mark the live one dead or draw into it.
+ */
+const ptyGeneration = new Map<string, number>();
+
 /** Spawn (or respawn) a tab's pty and pipe its output into the view. */
 function spawnTabPty(sessionId: string, tab: Tab, term: Terminal): void {
   if (!BACKEND) return;
+  const generation = (ptyGeneration.get(tab.id) ?? 0) + 1;
+  ptyGeneration.set(tab.id, generation);
+  const current = (): boolean => ptyGeneration.get(tab.id) === generation;
   activity.spawnedAt.set(tab.id, Date.now());
     void (async () => {
       try {
@@ -999,7 +1008,14 @@ function spawnTabPty(sessionId: string, tab: Tab, term: Terminal): void {
           80,
           24,
           (data) => {
-            activity.lastOutputAt.set(tab.id, Date.now());
+            if (!current()) return;
+            // Output proves the pty is alive: a stale exit frame from the
+            // process this spawn replaced must not keep the tab "done".
+            if (noteOutput(activity, tab.id, Date.now())) {
+              renderTabs();
+              renderSessions();
+              updateWindowTitle();
+            }
             sawOutput.add(tab.id);
             outputWaiters.get(tab.id)?.();
             term.write(data);
@@ -1018,6 +1034,7 @@ function spawnTabPty(sessionId: string, tab: Tab, term: Terminal): void {
             }
           },
           (code) => {
+            if (!current()) return;
             // A parked pty exits on purpose: keep the tab and its scrollback.
             if (parkedTabs.has(tab.id)) {
               renderTabs();
@@ -1036,6 +1053,7 @@ function spawnTabPty(sessionId: string, tab: Tab, term: Terminal): void {
             window.setTimeout(() => dropSessionIfLastTab(sessionId, tab.id), 0);
           },
           (message) => {
+            if (!current()) return;
             // A missing cwd or shell arrives as an error frame, not an exit.
             // Surface it and keep the tab retryable instead of a blank pane.
             activity.exited.add(tab.id);
@@ -1045,6 +1063,13 @@ function spawnTabPty(sessionId: string, tab: Tab, term: Terminal): void {
             reportDebugStage("pty-error", { tab: tab.id, message });
           },
         );
+        // The worker acknowledged the pty: clear any exit mark a previous
+        // process left behind (parking, a failed spawn, a stale frame).
+        if (noteSpawned(activity, tab.id, activity.spawnedAt.get(tab.id) ?? Date.now())) {
+          renderTabs();
+          renderSessions();
+          updateWindowTitle();
+        }
         // The pty exists now. The fit that ran when the tab was created may
         // have raced the spawn and been dropped by the worker, leaving the
         // pty at the default size; size it to the real surface here too.
