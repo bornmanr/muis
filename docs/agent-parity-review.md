@@ -22,9 +22,8 @@ From `README.md`, `ROADMAP.md`, `docs/deferred.md`:
 
 - One terminal per tab. Splits are an explicit non-goal.
 - The UI holds no PTY state: one `muis-worker` per session.
-- Chrome follows the Breeze/Veldmuis target, not a generic terminal theme.
-- Optional `veldmuis-muis` package; the app is a terminal, not an agent
-  orchestrator.
+- Chrome follows the Breeze target, not a generic terminal theme.
+- Standalone packaging; the app is a terminal, not an agent orchestrator.
 - Windows is source-only through the browser hosts; no packaged artifact.
 
 Every candidate below is judged against this: **does it make muis a better
@@ -99,7 +98,7 @@ plugin API, scriptable browser.
 
 Read: muis trails on **persistence**, **agent state**, and **automation** —
 and is at parity or ahead on **native chrome**, **browser pane**, and
-**packaging for Veldmuis**.
+**standalone packaging**.
 
 ---
 
@@ -315,7 +314,7 @@ Recommendation: **yes** (theme packs; live reload only for theme/font).
 
 **D20 · Font ligatures + fallback chains** — Ghostty, kitty, WezTerm
 Effort **S–M** · Risk: xterm.js WebGL renderer quirks.
-Recommendation: **defer** (cosmetic; Veldmuis default font may not need it).
+Recommendation: **defer** (cosmetic; the default font may not need it).
 
 **D21 · Inline images (kitty graphics / sixel)** — Ghostty, kitty, WezTerm
 Effort **L** · Risk: **high** in WebKitGTK + WebGL; big surface, small demand.
@@ -448,7 +447,7 @@ the daemon model works.
 
 **D36 · Snor sends to other tabs** — parked with the Snor engine
 An orchestrator (Snor) tells another tab to do something: "also run the
-Veldmuis task in the veldmuis tab". The transport is D12's `send`, so the work
+build task in the project tab". The transport is D12's `send`, so the work
 is policy: address by tab/workspace/agent name, mark the message in the target
 tab as coming from Snor, require a delivery receipt (`capture` after send),
 rate-limit, and confirm when the target tab is `blocked` (typing into an

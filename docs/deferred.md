@@ -17,16 +17,16 @@ solid and the project is otherwise quiet.
   and `wait` are in, one card per plan plus one continuation turn. Still
   open: several queued plans, a longer running loop, and an ACP surface
   if Snor ever needs to run arbitrary commands.
-- **neofetch/fastfetch branding.** Add a fastfetch preset/logo for
-  muis/Veldmuis. muis already exports `TERM_PROGRAM=muis` for spawned
-  shells (`crates/muis-worker/src/main.rs`).
+- **neofetch/fastfetch branding.** Add a fastfetch preset/logo for muis. muis
+  already exports `TERM_PROGRAM=muis` for spawned shells
+  (`crates/muis-worker/src/main.rs`).
 
 ## Removed build paths
 
 Windows (portable exe and installer), Flatpak, AppImage, and the AUR package
 were removed to keep the build and release path focused on the Linux artifact
-Veldmuis repackages (`muis-<version>-x86_64-linux.tar.gz`). Their CI jobs,
-packaging files, docs, and platform-specific code are gone.
+(`muis-<version>-x86_64-linux.tar.gz`). Their CI jobs, packaging files, docs,
+and platform-specific code are gone.
 
 Windows is now supported from source instead, through the browser server
 (`cargo run -p muis-server`, see the README): the same crates compile for
@@ -43,17 +43,15 @@ this removal, especially `.github/workflows/release.yml`, `packaging/flatpak/`,
 
 - **Updates:** package managers only. muis makes no update checks and never
   self-updates; the website links to GitHub releases.
-- **Website:** the landing page lives in `ruannnebornman/muis-website` and is
-  deployed to `muis.veldmuislinux.org` through Cloudflare Pages.
+- **Website:** the landing page lives in `ruannnebornman/muis-website`.
 - **Packaging:** the single Linux tarball. Windows, Flatpak, AppImage, and AUR
   stay removed.
-- **aarch64:** not planned; Veldmuis targets x86_64.
+- **aarch64:** not planned.
 
 ## Abandoned
 
-- **Veldmuis default terminal** (rollout Phase 4). Veldmuis ships Konsole
-  as its default; muis is an optional `veldmuis-muis` package. The old
-  `veldmuis-kaazrot`/wezterm default-terminal wiring is gone.
+- **Distribution packaging.** muis is standalone and is no longer shipped by
+  a distribution.
 - **Export/import of session state.** It existed for the HTML preview
   mock only; not wanted.
 - **Split panes.** Not wanted; muis is one terminal per tab.

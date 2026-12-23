@@ -1,10 +1,10 @@
 # muis
 
-muis is the terminal emulator for Veldmuis: Rust backend, xterm.js
-frontend, Tauri native window. It ships as the Veldmuis Arch system package
-(the default).
+muis is a standalone terminal emulator: Rust backend, xterm.js frontend,
+Tauri native window. It is deprecated and receives only critical fixes; it is
+no longer packaged by or connected to Veldmuis.
 
-The packaged artifacts are the Veldmuis Linux tarball and the `@veldmuis/muis` npm
+The packaged artifacts are the Linux tarball and the `muis-terminal` npm
 package. Windows has no installer and no packaged binary: it runs in browser
 mode from the npm package (no checkout, no build step) or from source, either
 on Node (`npm start`) or, where policy allows compiled binaries, via the Rust
@@ -106,7 +106,7 @@ The npm package carries the built frontend and the opencode plugin, so there
 is nothing to clone or build:
 
 ```powershell
-npm install -g @veldmuis/muis
+npm install -g muis-terminal
 muis
 ```
 
@@ -133,7 +133,7 @@ Chromium-family browser is found.
 
 npm 12 blocks dependency install scripts by default. Windows and macOS are
 unaffected because `node-pty` ships prebuilds; on Linux install with
-`npm install -g --allow-scripts=node-pty @veldmuis/muis`.
+`npm install -g --allow-scripts=node-pty muis-terminal`.
 
 ### Node host from source
 
@@ -331,7 +331,7 @@ recorded, and `window.__muisDebug()` snapshots tabs and sessions.
   opencode or codex reopen with the saved session (codex resumes the exact
   `thread-id` from its `notify` hook); plain shells start clean because
   scrollback is not saved.
-- Tabs track `cd` via OSC 7; fish on Veldmuis needs no setup.
+- Tabs track `cd` via OSC 7; fish needs no setup.
 - Idle agent tabs are parked: after `parkAfterMinutes` (default 30, `0`
   disables, config file only for now) a finished, off-screen tab with a
   resumable agent session has its process closed. The tab, its scrollback
@@ -417,7 +417,7 @@ whose uid differs from its own.
 ## Themes
 
 The built-ins (`default`, `tokyo-night`, `gruvbox`, `dracula`, `catppuccin`,
-`nord`, `veldmuis`, `orng`) live in code. Drop a pack in
+`nord`, `amber`, `orng`) live in code. Drop a pack in
 `~/.config/muis/themes/*.json` and it appears in settings, in the native window
 and in the browser hosts alike:
 
@@ -443,9 +443,6 @@ is the release trigger: `tag-release` waits for main CI, then dispatches the
 release workflow for that version, which builds, signs and publishes the Linux
 tarball. The release workflow also still accepts a pushed `v*` tag, as long as
 the tag matches `tauri.conf.json`.
-
-Veldmuis's `muis-release-watch` proposes its own pin bump from the signed
-release.
 
 ## MCP
 
@@ -498,9 +495,8 @@ opencode: add a local MCP server named `muis` whose command is `muis-mcp`.
 
 ## Shell integration (cwd + titles)
 
-Fish on Veldmuis already reports cwd (OSC 7) and titles (OSC 0), so
-tabs track `cd` with no setup. Other shells need a prompt hook, e.g.
-bash:
+Fish already reports cwd (OSC 7) and titles (OSC 0), so tabs track `cd`
+with no setup. Other shells need a prompt hook, e.g. bash:
 
 ```sh
 muis_osc7() { printf '\e]7;file://%s%s\e\\' "$HOSTNAME" "$PWD"; }

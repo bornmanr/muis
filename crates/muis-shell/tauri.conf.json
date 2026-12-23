@@ -2,7 +2,7 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "muis",
   "version": "1.8.9",
-  "identifier": "org.veldmuislinux.muis",
+  "identifier": "io.github.bornmanr.muis",
   "build": {
     "devUrl": "http://localhost:1420",
     "frontendDist": "../../src-ui/dist"
@@ -10,7 +10,7 @@
   "app": {
     "windows": [
       {
-        "title": "muis — a Veldmuis product",
+        "title": "muis",
         "width": 1100,
         "height": 700,
         "decorations": false

@@ -62,8 +62,8 @@ export function agentKindOf(
  * Codex writes `OSC 7501;state=…:app=codex` and Claude-style hooks may name
  * themselves too. That report comes from the tab's own pty, so it is the
  * earliest trustworthy answer even on shells whose OSC 133 markers carry no
- * command text (fish on Veldmuis), where nothing else binds the tab until a
- * turn completes. A session id that belongs to another agent is dropped
+ * command text (fish), where nothing else binds the tab until a turn
+ * completes. A session id that belongs to another agent is dropped
  * rather than reused.
  */
 export function bindReportedAgent(

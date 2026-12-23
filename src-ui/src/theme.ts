@@ -127,8 +127,8 @@ export const THEMES: Record<string, ThemeSpec> = {
     green: "#a3be8c",
     promptPath: "#a3be8c",
   },
-  /** Veldmuis Dawn wallpaper + KDE accent (240,176,48). */
-  veldmuis: {
+  /** Warm amber accent (240,176,48). */
+  amber: {
     accent: "#f0b030",
     accent2: "#e08040",
     green: "#b8bb26",

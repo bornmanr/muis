@@ -594,7 +594,7 @@ describe("bindReportedAgent", () => {
 describe("wantsAgentFallback", () => {
   it("shows the agent name when the command or the live report names it", () => {
     expect(wantsAgentFallback("codex", "codex resume --last", false, null)).toBe(true);
-    // fish on Veldmuis emits OSC 133 without the command text.
+    // fish emits OSC 133 without the command text.
     expect(wantsAgentFallback("codex", null, false, null)).toBe(true);
     expect(wantsAgentFallback("claude", null, false, "")).toBe(true);
   });
