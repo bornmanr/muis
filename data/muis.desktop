@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=muis
-Comment=muis terminal for Veldmuis
+Comment=muis terminal emulator
 Exec=muis
 Icon=muis
 Categories=System;TerminalEmulator;

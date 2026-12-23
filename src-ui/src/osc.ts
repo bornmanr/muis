@@ -9,8 +9,8 @@
  * Everything else passes through untouched (xterm still gets the full
  * byte stream). Sequences split across output chunks are reassembled.
  *
- * Fish on Veldmuis already emits cwd/title, so this works with zero shell
- * config. Other shells need an OSC 7 prompt hook (see README).
+ * Fish already emits cwd/title, so this works with zero shell config. Other
+ * shells need an OSC 7 prompt hook (see README).
  */
 
 export type NotifySource = "osc9" | "osc777" | "osc99" | "cli" | "command";

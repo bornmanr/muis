@@ -3,8 +3,7 @@ use std::path::PathBuf;
 /// Default shell probe, per platform.
 ///
 /// Linux: `$SHELL` when it points at something executable, else
-/// fish → bash → sh. Fish stays the Veldmuis default; the fallbacks
-/// keep fresh installs and containers working.
+/// fish → bash → sh. The fallbacks keep fresh installs and containers working.
 /// Windows: pwsh → powershell → cmd from PATH, else `%SystemRoot%\System32`.
 pub fn default_shell() -> PathBuf {
     #[cfg(windows)]

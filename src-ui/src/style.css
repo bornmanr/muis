@@ -16,8 +16,8 @@
   --border-dark:#17191b;
   --fg:#fcfcfc; --dim:#9ca4ab; --accent:#3daee9; --accent2:#7bbfb6; --green:#9ece6a; --yellow:#e0af68; --red:#da4453; --cyan:#3daee9;
   --prompt-user:#3daee9; --prompt-host:#7bbfb6; --prompt-path:#9ece6a;
-  /* Fixed brand accent: the Veldmuis amber, independent of the active theme. */
-  --brand-veldmuis:#f0b030;
+  /* Fixed brand accent: amber, independent of the active theme. */
+  --brand-amber:#f0b030;
   --radius:4px;
   --font:'JetBrains Mono',ui-monospace,SFMono-Regular,Menlo,monospace;
   --uifont:'Noto Sans',system-ui,'Segoe UI',Roboto,sans-serif;
@@ -54,11 +54,6 @@ body{
 .app-icon img{width:100%;height:100%;object-fit:contain;display:block}
 .app-brand{display:flex; flex-direction:column; justify-content:center; gap:3px; line-height:1; min-width:0; overflow:hidden}
 .app-title{font-size:13px; font-weight:600; color:#fcfcfc; white-space:nowrap}
-.app-vendor{
-  display:flex; align-items:center; gap:5px; font-size:8.5px; font-weight:600;
-  letter-spacing:.13em; text-transform:uppercase; color:#a2aab1; white-space:nowrap;
-}
-.app-vendor-dot{width:3px; height:3px; border-radius:50%; background:var(--brand-veldmuis); flex:0 0 auto}
 .test-badge{
   flex:0 0 auto; font-size:10px; font-weight:700; letter-spacing:.06em;
   text-transform:uppercase; color:#10210f; background:var(--yellow);
@@ -85,7 +80,7 @@ body{
 .deprecation-banner{
   flex:0 0 auto; display:flex; align-items:center; justify-content:center;
   padding:7px 12px; background:#3b2d16; border-bottom:1px solid var(--border-dark);
-  color:var(--brand-veldmuis); font-family:var(--uifont); font-size:12.5px;
+  color:var(--brand-amber); font-family:var(--uifont); font-size:12.5px;
   font-weight:600; text-align:center; user-select:none;
 }
 .main{flex:1; display:flex; min-height:0}

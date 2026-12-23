@@ -1,5 +1,5 @@
 {
-  "name": "@veldmuis/muis",
+  "name": "muis-terminal",
   "version": "0.1.0",
   "description": "muis terminal emulator: a browser host for agent terminals, with no compiled binary",
   "type": "module",

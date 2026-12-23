@@ -132,10 +132,7 @@ describe("muis chrome", () => {
 
   it("renders the target chrome: titlebar, sidebar, tabbar, statusbar, terminal", async () => {
     assert.equal(await driver.findElement(By.css(".app-title")).getText(), "muis");
-    assert.match(
-      await driver.findElement(By.css(".app-brand .app-vendor")).getText(),
-      /^a veldmuis product$/i,
-    );
+    assert.equal((await driver.findElements(By.css(".app-vendor"))).length, 0);
     assert.ok(await driver.findElement(By.css("#titleSearch")).isDisplayed());
     assert.ok((await driver.findElements(By.css(".session"))).length >= 1);
     assert.equal((await tabs()).length, 1);

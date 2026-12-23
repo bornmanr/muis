@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Install a packed tarball into a throwaway prefix and start it the way a user
- * does after `npm install -g @veldmuis/muis`. Unit tests import the modules
+ * does after `npm install -g muis-terminal`. Unit tests import the modules
  * from the checkout, so only this proves the published file set is complete:
  * a missing runtime module fails at startup with `ERR_MODULE_NOT_FOUND`.
  *

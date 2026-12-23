@@ -83,8 +83,7 @@ Legend: `[x]` settled+locked · `[~]` decided, needs test · `[ ]` open.
       `crates/muis-shell/tauri.conf.json`. A branch left behind by a failed
       PR step is reused once its version matches. `tag-release` then
       dispatches the release workflow once main is green, because a tag pushed
-      with `GITHUB_TOKEN` would not start one. Veldmuis's own release watch
-      picks the signed release up afterwards.
+      with `GITHUB_TOKEN` would not start one.
 - [x] P4: shell-integration installer, documented config + theme packs,
       worktree-per-tab, task launcher, memory conventions.
 
@@ -107,14 +106,9 @@ Legend: `[x]` settled+locked · `[~]` decided, needs test · `[ ]` open.
 ## Removed
 
 - Windows, Flatpak, AppImage, and AUR packaging. muis now builds and ships
-  only the Linux artifact Veldmuis consumes. The removed jobs, packaging,
-  docs, and platform code remain in git history; see `docs/deferred.md`
-  before restoring any of them.
-
-## Abandoned
-
-- Making muis the Veldmuis default terminal. Veldmuis ships Konsole; muis
-  is an optional `veldmuis-muis` package. See `docs/deferred.md`.
+  only the standalone Linux artifact. The removed jobs, packaging, docs, and
+  platform code remain in git history; see `docs/deferred.md` before restoring
+  any of them.
 
 ## Deferred
 

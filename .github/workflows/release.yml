@@ -48,7 +48,7 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
 
-  # The npm package is the Windows path: `npm i -g @veldmuis/muis`, no compiled
+  # The npm package is the Windows path: `npm i -g muis-terminal`, no compiled
   # binary and no checkout. Like the tarball, only a tagged main publishes it.
   npm-package:
     name: npm package
@@ -97,14 +97,15 @@ jobs:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
+          name=$(node -p "require('./package.json').name")
           version=$(node -p "require('./package.json').version")
-          if npm view "@veldmuis/muis@${version}" version >/dev/null 2>&1; then
-            echo "@veldmuis/muis@${version} is already published; skipping"
+          if npm view "${name}@${version}" version >/dev/null 2>&1; then
+            echo "${name}@${version} is already published; skipping"
           else
             npm publish --access public
           fi
 
-  # The Linux tarball is the artifact Veldmuis repackages as veldmuis-muis.
+  # The standalone Linux tarball.
   linux-tarball:
     name: Linux tarball
     needs: version

@@ -1186,7 +1186,7 @@
       <rect x="40" y="530" width="450" height="100" rx="10" class="bbY"/>
       <text x="56" y="558" class="bt">Package / release outputs</text>
       <text x="56" y="582" class="bs">Linux tarball</text>
-      <text x="56" y="602" class="bs">Veldmuis repackages the signed tarball</text>
+      <text x="56" y="602" class="bs">Signed tarball is the only artifact</text>
 
       <path class="baA" d="M1115 156 V492 H1000 V575 H980"/>
       <text x="1122" y="404" class="lb">ui-dist</text>
@@ -1232,8 +1232,8 @@ npm run test:live:x11 --prefix tests/e2e</code></pre>
 <section id="packaging">
   <h2><span class="n">09</span> Packaging matrix</h2>
   <p class="sub">
-    The Veldmuis Linux tarball is the only supported artifact. The worker
-    and notify CLI ship as siblings of the shell binary.
+    The Linux tarball is the only supported artifact. The worker and notify
+    CLI ship as siblings of the shell binary.
   </p>
 
   <table>
@@ -1636,7 +1636,7 @@ npm run test:live:x11 --prefix tests/e2e</code></pre>
       <text x="20" y="222" class="gs">Docs-only changes (Markdown, docs/**) are ignored by the CI trigger. A docs-only PR therefore has no workflow run.</text>
       <text x="20" y="242" class="gs">A push to main runs the same CI again. The tag is the release switch; there is no separate “build release” button.</text>
       <text x="20" y="262" class="gs">The release workflow is the only job with contents: write, and it only runs for a tag push (workflow_dispatch builds but does not publish).</text>
-      <text x="20" y="282" class="gs">Downstream: Veldmuis packages repackage the signed upstream release tarball.</text>
+      <text x="20" y="282" class="gs">Downstream: consumers download the signed release tarball directly.</text>
     </svg>
     <figcaption>Figure 10 — GitHub flow. CI validates the PR; a version tag on main drives the release pipeline.</figcaption>
   </figure>
@@ -1658,7 +1658,7 @@ npm run test:live:x11 --prefix tests/e2e</code></pre>
         <li>Bump <code>crates/muis-shell/tauri.conf.json</code>.</li>
         <li>Tag <code>v&lt;version&gt;</code> on <code>main</code> and push the tag.</li>
         <li>Let <code>release.yml</code> build, sign, verify, and publish.</li>
-        <li>Update the Veldmuis package that repackages the release.</li>
+        <li>Announce the release to users.</li>
       </ul>
     </div>
   </div>
@@ -1686,7 +1686,7 @@ npm run test:live:x11 --prefix tests/e2e</code></pre>
         <li><b>Scrollback snapshots are gone.</b> Sessions persist as <code>sessions.json</code> only; there is no 30 s snapshot loop and no per-tab scrollback file.</li>
         <li><b>The statusbar is cwd, git branch, and clock.</b> CPU/RAM/GPU and the <code>system-stats</code> event were removed; the config still accepts segment flags for the remaining segments.</li>
         <li><b>Some counts drift.</b> Test-file and job counts are approximate; the workflows and test directories are authoritative.</li>
-        <li><b>Windows, Flatpak, AppImage, and AUR packaging were removed.</b> Only the Veldmuis Linux tarball build remains; older platform notes in this page were pruned with them.</li>
+        <li><b>Windows, Flatpak, AppImage, and AUR packaging were removed.</b> Only the standalone Linux tarball build remains; older platform notes in this page were pruned with them.</li>
         <li><b>Planning docs mention ACP/agent code that is not in this tree.</b> <code>crates/muis-shell/src/</code> contains only <code>bridge</code>, <code>logging</code>, <code>main</code>, and <code>persist</code>.</li>
         <li><b><code>muis-core</code> session/config structs are not wired into the live shell</b>; the TS store is authoritative for the running app, while the Rust types are exercised by unit tests.</li>
         <li><b>Worker reconnect is a hook, not a UX.</b> <code>onWorkerDead</code> exists but no caller surfaces it yet.</li>
