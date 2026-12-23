@@ -638,6 +638,13 @@ winControls.append(winMin, winMax, winClose);
 tbRight.append(searchBox, winControls);
 titlebar.append(tbLeft, tbRight);
 
+const deprecationBanner = document.createElement("div");
+deprecationBanner.className = "deprecation-banner";
+deprecationBanner.id = "deprecationBanner";
+deprecationBanner.setAttribute("role", "status");
+deprecationBanner.textContent =
+  "muis is being deprecated — expect only critical fixes from here on.";
+
 const mainRow = document.createElement("div");
 mainRow.className = "main";
 const sidebar = document.createElement("div");
@@ -748,7 +755,7 @@ panelSlot.className = "sidepanel";
 panelSlot.style.display = "none";
 
 mainRow.append(sidebar, center, previewSlot, panelSlot);
-app.append(titlebar, mainRow);
+app.append(titlebar, deprecationBanner, mainRow);
 
 /* ---------------- titlebar: search + window controls ---------------- */
 

@@ -82,6 +82,12 @@ body{
 .win-btn:hover .win-btn-icon{background:#3d4349}
 .win-btn.close:hover{color:#fff}
 .win-btn.close:hover .win-btn-icon{background:#da4453}
+.deprecation-banner{
+  flex:0 0 auto; display:flex; align-items:center; justify-content:center;
+  padding:7px 12px; background:#3b2d16; border-bottom:1px solid var(--border-dark);
+  color:var(--brand-veldmuis); font-family:var(--uifont); font-size:12.5px;
+  font-weight:600; text-align:center; user-select:none;
+}
 .main{flex:1; display:flex; min-height:0}
 /* sessions sidebar */
 .sidebar{
