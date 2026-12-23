@@ -139,6 +139,9 @@ describe("muis chrome", () => {
     assert.ok(await driver.findElement(By.css("#titleSearch")).isDisplayed());
     assert.ok((await driver.findElements(By.css(".session"))).length >= 1);
     assert.equal((await tabs()).length, 1);
+    const banner = await driver.findElement(By.css(".deprecation-banner"));
+    assert.ok(await banner.isDisplayed());
+    assert.match(await banner.getText(), /muis is being deprecated/i);
     assert.ok(await driver.findElement(By.css(".statusbar")).isDisplayed());
     assert.ok(await driver.findElement(By.css(".pane-head")).isDisplayed());
     assert.match(await driver.findElement(By.css(".pane-head")).getText(), /ready/);
